@@ -129,7 +129,7 @@ export class Server extends EventEmitter {
 
   async handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const request = new NodeRequest({req, res})
-    const response = await this.handler(request)
+    const response = await this.handler(request, true)
     const writeHead = res.writeHead
     if (
       req.httpVersionMajor !== 1 ||
@@ -192,7 +192,7 @@ export class Server extends EventEmitter {
     return this.handler(req)
   }
 
-  private async handler(req: Request | ServerRequest) {
+  private async handler(req: Request | ServerRequest, useNodeResponse = false) {
     const context = this.createContext()
     const headers = new Headers()
 
@@ -230,7 +230,9 @@ export class Server extends EventEmitter {
 
     if (req.method === 'GET') {
       const handler = this.handlers.GET
-      const res = await handler.send(req, context, headers).catch(onError)
+      const res = await handler
+        .send(req, context, headers, useNodeResponse)
+        .catch(onError)
       context.abort()
       return res
     }

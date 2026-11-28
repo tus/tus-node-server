@@ -2,6 +2,7 @@ import 'should'
 
 import {strict as assert} from 'node:assert'
 import {once} from 'node:events'
+import {createReadStream} from 'node:fs'
 import fs from 'node:fs/promises'
 import http from 'node:http'
 import type {AddressInfo} from 'node:net'
@@ -154,7 +155,7 @@ describe('Server', () => {
       request(listener).post('/').expect(412, 'Tus-Resumable Required\n', done)
     })
 
-    const pagesApp = (onHandled?: () => void) =>
+    const pagesApp = (onHandled?: () => void, tus = server) =>
       http.createServer((req, res) => {
         Object.assign(res, {revalidate: async () => {}})
         const writeHead = res.writeHead.bind(res)
@@ -179,7 +180,7 @@ describe('Server', () => {
           }
         }
         res.setHeader('X-App', 'pages')
-        void server.handle(req, res).then(onHandled, (error) => res.destroy(error))
+        void tus.handle(req, res).then(onHandled, (error) => res.destroy(error))
       })
 
     it('preserves upload headers through Next.js Pages middleware', async () => {
@@ -212,6 +213,35 @@ describe('Server', () => {
       })
       const response = await request(pagesApp()).get('/failed-stream').expect(500)
       assert.equal(response.headers['x-success'], undefined)
+    })
+
+    it('returns 500 when a built-in download fails before sending any bytes', async () => {
+      const store = sinon.createStubInstance(FileStore)
+      store.getUpload.resolves(new Upload({id: 'failed-download', size: 3, offset: 3}))
+      store.read.callsFake(() => createReadStream(path.join(directory, 'missing-file')))
+      const tus = new Server({path: '/files', datastore: store})
+      const app = http.createServer((req, res) => {
+        void tus.handle(req, res).catch((error) => res.destroy(error))
+      })
+
+      const response = await request(app).get('/files/failed-download').expect(500)
+      assert.equal(response.headers['content-disposition'], undefined)
+    })
+
+    it('handles a download stream that fails while releasing the upload lock', async () => {
+      const store = sinon.createStubInstance(FileStore)
+      store.getUpload.resolves(new Upload({id: 'failed-download', size: 3, offset: 3}))
+      let streamClosed: Promise<void> | undefined
+      store.read.callsFake(() => {
+        const stream = createReadStream(path.join(directory, 'missing-file'))
+        streamClosed = new Promise((resolve) => stream.once('close', resolve))
+        return stream
+      })
+      const locker = {
+        newLock: () => ({lock: async () => {}, unlock: async () => streamClosed}),
+      }
+      const tus = new Server({path: '/files', datastore: store, locker})
+      await request(pagesApp(undefined, tus)).get('/files/failed-download').expect(500)
     })
 
     it('keeps separate Set-Cookie headers through Pages middleware', async () => {
