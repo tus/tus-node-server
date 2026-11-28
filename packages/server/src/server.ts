@@ -129,15 +129,70 @@ export class Server extends EventEmitter {
 
   async handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const request = new NodeRequest({req, res})
-    const response = await this.handler(request)
-    return sendNodeResponse(res, response)
+    const response = await this.handler(request, true)
+    const writeHead = res.writeHead
+    if (
+      req.httpVersionMajor !== 1 ||
+      writeHead === http.ServerResponse.prototype.writeHead ||
+      res.headersSent ||
+      // revalidate is attached by the Next.js Pages API resolver.
+      typeof Reflect.get(res, 'revalidate') !== 'function'
+    ) {
+      return sendNodeResponse(res, response)
+    }
+
+    // Next.js compression accepts a headers object but misreads the flat array
+    // from srvx. Translate at write time so stream errors can still set the status.
+    const middlewareWriteHead: typeof writeHead = function (this: typeof res, ...args) {
+      const index = typeof args[1] === 'string' ? 2 : 1
+      const raw = args[index]
+      if (
+        Array.isArray(raw) &&
+        raw.length % 2 === 0 &&
+        raw.every((field) => typeof field === 'string')
+      ) {
+        const fields: Record<string, string | string[]> = Object.create(null)
+        for (let i = 0; i < raw.length; i += 2) {
+          const name = raw[i].toLowerCase()
+          const previous = fields[name]
+          const value = raw[i + 1]
+          fields[name] = previous === undefined ? value : [previous, value].flat()
+        }
+        args[index] = fields
+      }
+      return Reflect.apply(writeHead, this, args)
+    }
+
+    const end = res.end
+    const middlewareEnd: typeof end = function (this: typeof res, ...args: unknown[]) {
+      const callback = args[0]
+      if (typeof callback !== 'function') return Reflect.apply(end, this, args)
+
+      // Compression treats the first end argument as a chunk and drops callbacks.
+      const complete = () => {
+        this.off('finish', complete)
+        this.off('close', complete)
+        callback()
+      }
+      this.once('finish', complete)
+      this.once('close', complete)
+      return Reflect.apply(end, this, [])
+    }
+    res.writeHead = middlewareWriteHead
+    res.end = middlewareEnd
+    try {
+      return await sendNodeResponse(res, response)
+    } finally {
+      if (res.writeHead === middlewareWriteHead) res.writeHead = writeHead
+      if (res.end === middlewareEnd) res.end = end
+    }
   }
 
   async handleWeb(req: Request): Promise<Response> {
     return this.handler(req)
   }
 
-  private async handler(req: Request | ServerRequest) {
+  private async handler(req: Request | ServerRequest, useNodeResponse = false) {
     const context = this.createContext()
     const headers = new Headers()
 
@@ -175,7 +230,9 @@ export class Server extends EventEmitter {
 
     if (req.method === 'GET') {
       const handler = this.handlers.GET
-      const res = await handler.send(req, context, headers).catch(onError)
+      const res = await handler
+        .send(req, context, headers, useNodeResponse)
+        .catch(onError)
       context.abort()
       return res
     }

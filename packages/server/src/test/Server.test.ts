@@ -2,15 +2,18 @@ import 'should'
 
 import {strict as assert} from 'node:assert'
 import {once} from 'node:events'
+import {createReadStream} from 'node:fs'
 import fs from 'node:fs/promises'
 import http from 'node:http'
 import type {AddressInfo} from 'node:net'
 import path from 'node:path'
+import {Readable} from 'node:stream'
 import {FileStore} from '@tus/file-store'
 import {Server} from '@tus/server'
 import {DataStore, ERRORS, EVENTS, Metadata, TUS_RESUMABLE, Upload} from '@tus/utils'
 import httpMocks from 'node-mocks-http'
 import sinon from 'sinon'
+import {FastResponse} from 'srvx/node'
 import request from 'supertest'
 import Throttle from 'throttle'
 
@@ -150,6 +153,109 @@ describe('Server', () => {
 
     it('should 412 !OPTIONS requests without the Tus header', (done) => {
       request(listener).post('/').expect(412, 'Tus-Resumable Required\n', done)
+    })
+
+    const pagesApp = (onHandled?: () => void, tus = server) =>
+      http.createServer((req, res) => {
+        Object.assign(res, {revalidate: async () => {}})
+        const writeHead = res.writeHead.bind(res)
+        res.writeHead = (
+          status,
+          reason?,
+          headers?: http.OutgoingHttpHeaders | http.OutgoingHttpHeader[]
+        ) => {
+          if (typeof reason !== 'string') return writeHead(status, reason)
+          // The compression bundled with Next.js Pages cannot read flat arrays.
+          return writeHead(status, reason, Array.isArray(headers) ? undefined : headers)
+        }
+        if (onHandled) {
+          const end = res.end.bind(res)
+          res.end = (chunk?: unknown) => {
+            assert.notEqual(
+              typeof chunk,
+              'function',
+              'compression treats this argument as body data'
+            )
+            return end(chunk)
+          }
+        }
+        res.setHeader('X-App', 'pages')
+        void tus.handle(req, res).then(onHandled, (error) => res.destroy(error))
+      })
+
+    it('preserves upload headers through Next.js Pages middleware', async () => {
+      await request(pagesApp())
+        .post('/test/output')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Length', '1')
+        .expect(201)
+        .expect('Location', /\/test\/output\/.+/)
+        .expect('Tus-Resumable', TUS_RESUMABLE)
+        .expect('X-App', 'pages')
+    })
+
+    it('finishes a buffered response through Pages compression middleware', async () => {
+      const body = 'buffered response '.repeat(100)
+      const onHandled = sinon.spy()
+      server.get('/buffered', () => new FastResponse(body))
+      await request(pagesApp(onHandled)).get('/buffered').expect(200, body)
+      assert.equal(onHandled.calledOnce, true)
+    })
+
+    it('preserves an early stream error through Pages middleware', async () => {
+      server.get('/failed-stream', () => {
+        const body = new Readable({
+          read() {
+            this.destroy(new Error('read failed'))
+          },
+        })
+        return new FastResponse(body, {headers: {'X-Success': 'true'}})
+      })
+      const response = await request(pagesApp()).get('/failed-stream').expect(500)
+      assert.equal(response.headers['x-success'], undefined)
+    })
+
+    it('returns 500 when a built-in download fails before sending any bytes', async () => {
+      const store = sinon.createStubInstance(FileStore)
+      store.getUpload.resolves(new Upload({id: 'failed-download', size: 3, offset: 3}))
+      store.read.callsFake(() => createReadStream(path.join(directory, 'missing-file')))
+      const tus = new Server({path: '/files', datastore: store})
+      const app = http.createServer((req, res) => {
+        void tus.handle(req, res).catch((error) => res.destroy(error))
+      })
+
+      const response = await request(app).get('/files/failed-download').expect(500)
+      assert.equal(response.headers['content-disposition'], undefined)
+    })
+
+    it('handles a download stream that fails while releasing the upload lock', async () => {
+      const store = sinon.createStubInstance(FileStore)
+      store.getUpload.resolves(new Upload({id: 'failed-download', size: 3, offset: 3}))
+      let streamClosed: Promise<void> | undefined
+      store.read.callsFake(() => {
+        const stream = createReadStream(path.join(directory, 'missing-file'))
+        streamClosed = new Promise((resolve) => stream.once('close', resolve))
+        return stream
+      })
+      const locker = {
+        newLock: () => ({lock: async () => {}, unlock: async () => streamClosed}),
+      }
+      const tus = new Server({path: '/files', datastore: store, locker})
+      await request(pagesApp(undefined, tus)).get('/files/failed-download').expect(500)
+    })
+
+    it('keeps separate Set-Cookie headers through Pages middleware', async () => {
+      server.get('/cookies', () => {
+        const headers = new Headers()
+        headers.append('Set-Cookie', 'first=1; Path=/')
+        headers.append('Set-Cookie', 'second=2; Path=/')
+        return new Response('ok', {status: 202, statusText: 'Queued', headers})
+      })
+      const response = await request(pagesApp()).get('/cookies').expect(202, 'ok')
+      assert.deepEqual(response.headers['set-cookie'], [
+        'first=1; Path=/',
+        'second=2; Path=/',
+      ])
     })
 
     it('should include CORS headers on 412 and validation 400 responses', async () => {
