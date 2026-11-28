@@ -162,11 +162,29 @@ export class Server extends EventEmitter {
       }
       return Reflect.apply(writeHead, this, args)
     }
+
+    const end = res.end
+    const middlewareEnd: typeof end = function (this: typeof res, ...args: unknown[]) {
+      const callback = args[0]
+      if (typeof callback !== 'function') return Reflect.apply(end, this, args)
+
+      // Compression treats the first end argument as a chunk and drops callbacks.
+      const complete = () => {
+        this.off('finish', complete)
+        this.off('close', complete)
+        callback()
+      }
+      this.once('finish', complete)
+      this.once('close', complete)
+      return Reflect.apply(end, this, [])
+    }
     res.writeHead = middlewareWriteHead
+    res.end = middlewareEnd
     try {
       return await sendNodeResponse(res, response)
     } finally {
       if (res.writeHead === middlewareWriteHead) res.writeHead = writeHead
+      if (res.end === middlewareEnd) res.end = end
     }
   }
 

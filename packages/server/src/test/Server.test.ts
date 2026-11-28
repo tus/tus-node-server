@@ -154,7 +154,7 @@ describe('Server', () => {
       request(listener).post('/').expect(412, 'Tus-Resumable Required\n', done)
     })
 
-    const pagesApp = () =>
+    const pagesApp = (onHandled?: () => void) =>
       http.createServer((req, res) => {
         Object.assign(res, {revalidate: async () => {}})
         const writeHead = res.writeHead.bind(res)
@@ -167,8 +167,19 @@ describe('Server', () => {
           // The compression bundled with Next.js Pages cannot read flat arrays.
           return writeHead(status, reason, Array.isArray(headers) ? undefined : headers)
         }
+        if (onHandled) {
+          const end = res.end.bind(res)
+          res.end = (chunk?: unknown) => {
+            assert.notEqual(
+              typeof chunk,
+              'function',
+              'compression treats this argument as body data'
+            )
+            return end(chunk)
+          }
+        }
         res.setHeader('X-App', 'pages')
-        void server.handle(req, res)
+        void server.handle(req, res).then(onHandled, (error) => res.destroy(error))
       })
 
     it('preserves upload headers through Next.js Pages middleware', async () => {
@@ -180,6 +191,14 @@ describe('Server', () => {
         .expect('Location', /\/test\/output\/.+/)
         .expect('Tus-Resumable', TUS_RESUMABLE)
         .expect('X-App', 'pages')
+    })
+
+    it('finishes a buffered response through Pages compression middleware', async () => {
+      const body = 'buffered response '.repeat(100)
+      const onHandled = sinon.spy()
+      server.get('/buffered', () => new FastResponse(body))
+      await request(pagesApp(onHandled)).get('/buffered').expect(200, body)
+      assert.equal(onHandled.calledOnce, true)
     })
 
     it('preserves an early stream error through Pages middleware', async () => {
