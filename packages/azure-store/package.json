@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@tus/utils": "^0.7.0",
-    "@azure/storage-blob": "^12.24.0",
+    "@azure/storage-blob": "^12.34.0",
     "debug": "^4.3.4"
   },
   "devDependencies": {
