@@ -768,6 +768,25 @@ describe('S3DataStore', () => {
       return metadata['upload-id']
     }
 
+    async function putPart(partNumber: number, body: Buffer) {
+      await clientOf(a).uploadPart({
+        Bucket: bucket,
+        Key: id,
+        UploadId: await uploadId(),
+        PartNumber: partNumber,
+        Body: body,
+      })
+    }
+
+    async function partSizes() {
+      const {Parts = []} = await clientOf(b).listParts({
+        Bucket: bucket,
+        Key: id,
+        UploadId: await uploadId(),
+      })
+      return Object.fromEntries(Parts.map((part) => [part.PartNumber, part.Size]))
+    }
+
     beforeEach(() => {
       a = new S3Store({partSize: 6 * MiB, s3ClientConfig})
       b = new S3Store({partSize: 6 * MiB, s3ClientConfig})
@@ -875,6 +894,39 @@ describe('S3DataStore', () => {
       assert.deepEqual(await buffer(await b.read(id)), data)
     })
 
+    it('should leave the upload as it is when it rejects a write', async () => {
+      await start(2 * minPartSize + 2048)
+      await patch(a, minPartSize)
+      // The server has checked the client's offset and is about to write.
+      const {offset} = await b.getUpload(id)
+      assert.equal(offset, minPartSize)
+      // Part 2 lands late. So did a part after a missing one and an incomplete part that
+      // does not start where the parts end. A write removes those, once it is accepted.
+      await putPart(2, data.subarray(minPartSize, 2 * minPartSize))
+      await putPart(4, data.subarray(0, 1024))
+      await putIncompletePart(data.subarray(0, 1024), {'tus-offset': '0'})
+      const client = clientOf(b)
+      const uploadPart = sinon.spy(client, 'uploadPart')
+      const deleteObject = sinon.spy(client, 'deleteObject')
+      const putObject = sinon.spy(client, 'putObject')
+
+      await assert.rejects(
+        b.write(Readable.from([data.subarray(offset, offset + 2048)]), id, offset),
+        ERRORS.INVALID_OFFSET
+      )
+      assert.equal(uploadPart.callCount, 0)
+      assert.equal(deleteObject.callCount, 0)
+      assert.equal(putObject.callCount, 0)
+      assert.deepEqual(await partSizes(), {1: minPartSize, 2: minPartSize, 4: 1024})
+      const {ContentLength, Metadata} = await incompletePart(b)
+      assert.equal(ContentLength, 1024)
+      assert.deepEqual(Metadata, {'tus-offset': '0'})
+
+      assert.equal(await patch(b, 2048), data.length)
+      assert.equal((await buffer(await b.read(id))).equals(data), true)
+      await assert.rejects(incompletePart(b), {name: 'NotFound'})
+    })
+
     it('should remove the upload when a late write replaced a part before completion', async () => {
       await start(6 * MiB + minPartSize)
       await patch(a, 6 * MiB)
@@ -948,15 +1000,6 @@ describe('S3DataStore', () => {
         }) as never)
       }
 
-      async function partSizes() {
-        const {Parts = []} = await clientOf(b).listParts({
-          Bucket: bucket,
-          Key: id,
-          UploadId: await uploadId(),
-        })
-        return Object.fromEntries(Parts.map((part) => [part.PartNumber, part.Size]))
-      }
-
       it('should resume from the missing part', async () => {
         await start(2 * 6 * MiB + KiB)
         failPart(a, 2)
@@ -988,6 +1031,77 @@ describe('S3DataStore', () => {
         assert.equal(await patch(b, data.length), data.length)
 
         assert.equal((await buffer(await b.read(id))).equals(data), true)
+      })
+
+      it('should wait for every part it empties before it rejects', async () => {
+        await start(2 * 6 * MiB + KiB)
+        await patch(a, 6 * MiB)
+        await putPart(3, data.subarray(0, KiB))
+        await putPart(4, data.subarray(0, KiB))
+        const client = clientOf(b)
+        const uploadPart = client.uploadPart.bind(client)
+        const reached = deferred()
+        const gate = deferred()
+        // Emptying part 3 fails while emptying part 4 is in flight.
+        sinon.stub(client, 'uploadPart').callsFake((async (input: {
+          PartNumber: number
+        }) => {
+          if (input.PartNumber === 3) {
+            await reached.promise
+            throw Object.assign(new Error('socket hang up'), {name: 'TimeoutError'})
+          }
+          reached.resolve()
+          await gate.promise
+          return uploadPart(input as never)
+        }) as never)
+
+        let settled = false
+        const write = patch(b, minPartSize).finally(() => {
+          settled = true
+        })
+        write.catch(() => {})
+        await reached.promise
+        await sleep(50)
+        // Rejecting now unlocks the upload. Part 4 would then be emptied after the next
+        // request stored it.
+        assert.equal(settled, false)
+
+        gate.resolve()
+        await assert.rejects(write, {name: 'TimeoutError'})
+        assert.deepEqual(await partSizes(), {1: 6 * MiB, 3: KiB, 4: 0})
+      })
+
+      it('should empty parts within the limit of concurrent part uploads', async () => {
+        b = new S3Store({partSize: 6 * MiB, maxConcurrentPartUploads: 2, s3ClientConfig})
+        await start(2 * 6 * MiB + KiB)
+        await patch(a, 6 * MiB)
+        for (const partNumber of [3, 4, 5, 6]) {
+          await putPart(partNumber, data.subarray(0, KiB))
+        }
+        const client = clientOf(b)
+        const uploadPart = client.uploadPart.bind(client)
+        let inFlight = 0
+        let peak = 0
+        sinon.stub(client, 'uploadPart').callsFake((async (input: never) => {
+          peak = Math.max(peak, ++inFlight)
+          try {
+            return await uploadPart(input)
+          } finally {
+            inFlight--
+          }
+        }) as never)
+
+        assert.equal(await patch(b, minPartSize), 6 * MiB + minPartSize)
+
+        assert.equal(peak, 2)
+        assert.deepEqual(await partSizes(), {
+          1: 6 * MiB,
+          2: minPartSize,
+          3: 0,
+          4: 0,
+          5: 0,
+          6: 0,
+        })
       })
     })
 
@@ -1094,6 +1208,36 @@ describe('S3DataStore', () => {
         /Delete failed/
       )
 
+      const tmpPath: string = await uniqueTmpFileName.firstCall.returnValue
+      for (let attempt = 0; attempt < 100 && fs.existsSync(tmpPath); attempt++) {
+        await sleep(20)
+      }
+      assert.equal(fs.existsSync(tmpPath), false)
+    })
+
+    it('removes the downloaded incomplete part when emptying a part fails', async () => {
+      const store = createStore()
+      // @ts-expect-error protected method
+      sinon.stub(store, 'getMetadata').resolves(metadata)
+      // Part 1 is missing.
+      // @ts-expect-error protected method
+      sinon.stub(store, 'retrieveParts').resolves([{PartNumber: 2, Size: 1024}])
+      // @ts-expect-error protected method
+      sinon.stub(store, 'getIncompletePart').resolves(Readable.from([Buffer.alloc(1024)]))
+      // @ts-expect-error protected method
+      sinon.stub(store, 'uploadPart').rejects(new Error('Upload failed'))
+      // @ts-expect-error protected method
+      const deleteIncompletePart = sinon.stub(store, 'deleteIncompletePart').resolves()
+      // @ts-expect-error protected method
+      const uniqueTmpFileName = sinon.spy(store, 'uniqueTmpFileName')
+
+      await assert.rejects(
+        store.write(Readable.from([Buffer.alloc(10)]), 'upload-id', 1024),
+        /Upload failed/
+      )
+
+      // It is still needed: the bytes were not written anywhere else.
+      assert.equal(deleteIncompletePart.callCount, 0)
       const tmpPath: string = await uniqueTmpFileName.firstCall.returnValue
       for (let attempt = 0; attempt < 100 && fs.existsSync(tmpPath); attempt++) {
         await sleep(20)
