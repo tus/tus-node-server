@@ -59,11 +59,28 @@ function calcOffsetFromParts(parts?: Array<AWS.Part>) {
   return parts && parts.length > 0 ? parts.reduce((a, b) => a + (b.Size ?? 0), 0) : 0
 }
 
+// S3 cannot refuse a write that arrives late, for example from a request that lost the
+// upload lock while its PutObject was still in flight. The incomplete part therefore
+// records the offset of its first byte, and only counts while that is where the parts end.
+// A late one then either holds the right bytes for its position or is ignored, instead of
+// being appended after parts that another request wrote in the meantime.
+const INCOMPLETE_PART_OFFSET = 'tus-offset'
+
+function incompletePartStartsAt(
+  metadata: Record<string, string> | undefined,
+  offset: number
+): boolean {
+  const stamp = metadata?.[INCOMPLETE_PART_OFFSET]
+  // Incomplete parts written before the stamp existed have none and count as they did.
+  return stamp === undefined || stamp === String(offset)
+}
+
 const S3_NOT_FOUND_ERROR_CODES = new Set(['NotFound', 'NoSuchKey', 'NoSuchUpload'])
 // Excludes `NotFound`, which the AWS SDK also assigns to any 404 without an S3 error code.
 const S3_MISSING_UPLOAD_ERROR_CODES = new Set(['NoSuchKey', 'NoSuchUpload'])
+const S3_INVALID_PART_ERROR_CODES = new Set(['InvalidPart'])
 
-function isS3NotFoundError(error: unknown, codes = S3_NOT_FOUND_ERROR_CODES): boolean {
+function isS3Error(error: unknown, codes: Set<string>): boolean {
   if (typeof error !== 'object' || error === null) {
     return false
   }
@@ -72,6 +89,10 @@ function isS3NotFoundError(error: unknown, codes = S3_NOT_FOUND_ERROR_CODES): bo
     ('name' in error && typeof error.name === 'string' && codes.has(error.name)) ||
     ('Code' in error && typeof error.Code === 'string' && codes.has(error.Code))
   )
+}
+
+function isS3NotFoundError(error: unknown, codes = S3_NOT_FOUND_ERROR_CODES): boolean {
+  return isS3Error(error, codes)
 }
 
 // Implementation (based on https://github.com/tus/tusd/blob/master/s3store/s3store.go)
@@ -260,22 +281,29 @@ export class S3Store extends DataStore {
     return data.ETag as string
   }
 
+  /**
+   * Stores a chunk that is too small for a part. `offset` is the offset of its first
+   * byte in the upload.
+   */
   protected async uploadIncompletePart(
     id: string,
-    readStream: fs.ReadStream | Readable
+    readStream: fs.ReadStream | Readable,
+    offset?: number
   ): Promise<string> {
     const data = await this.client.putObject({
       Bucket: this.bucket,
       Key: this.partKey(id, true),
       Body: readStream,
       Tagging: this.useCompleteTag('false'),
+      Metadata:
+        offset === undefined ? undefined : {[INCOMPLETE_PART_OFFSET]: String(offset)},
     })
     log(`[${id}] finished uploading incomplete part`)
     return data.ETag as string
   }
 
-  protected async downloadIncompletePart(id: string) {
-    const incompletePart = await this.getIncompletePart(id)
+  protected async downloadIncompletePart(id: string, offset?: number) {
+    const incompletePart = await this.getIncompletePart(id, offset)
 
     if (!incompletePart) {
       return
@@ -333,13 +361,33 @@ export class S3Store extends DataStore {
     }
   }
 
-  protected async getIncompletePart(id: string): Promise<Readable | undefined> {
+  /**
+   * Gets the incomplete part. When `offset` is given, the end of the uploaded parts,
+   * an incomplete part that does not start there was left by a late write: it is deleted
+   * and not returned.
+   */
+  protected async getIncompletePart(
+    id: string,
+    offset?: number
+  ): Promise<Readable | undefined> {
     try {
       const data = await this.client.getObject({
         Bucket: this.bucket,
         Key: this.partKey(id, true),
       })
-      return data.Body as Readable
+      const body = data.Body as Readable
+
+      // The stamp comes with the body, so the two cannot belong to different writes.
+      if (offset !== undefined && !incompletePartStartsAt(data.Metadata, offset)) {
+        log(`[${id}] removing an incomplete part that does not start at ${offset}`)
+        body.destroy()
+        await this.deleteIncompletePart(id).catch((error) => {
+          log(`[${id}] failed to remove a stale incomplete part`, error)
+        })
+        return undefined
+      }
+
+      return body
     } catch (error) {
       if (isS3NotFoundError(error)) {
         return undefined
@@ -349,12 +397,22 @@ export class S3Store extends DataStore {
     }
   }
 
-  protected async getIncompletePartSize(id: string): Promise<number | undefined> {
+  /**
+   * Gets the size of the incomplete part. When `offset` is given, the end of the uploaded
+   * parts, an incomplete part that does not start there is not counted.
+   */
+  protected async getIncompletePartSize(
+    id: string,
+    offset?: number
+  ): Promise<number | undefined> {
     try {
       const data = await this.client.headObject({
         Bucket: this.bucket,
         Key: this.partKey(id, true),
       })
+      if (offset !== undefined && !incompletePartStartsAt(data.Metadata, offset)) {
+        return undefined
+      }
       return data.ContentLength
     } catch (error) {
       if (isS3NotFoundError(error)) {
@@ -372,13 +430,15 @@ export class S3Store extends DataStore {
   }
 
   /**
-   * Uploads a stream to s3 using multiple parts
+   * Uploads a stream to s3 using multiple parts. `uploaded` is filled with the parts
+   * this call uploads, in part number order.
    */
   protected async uploadParts(
     metadata: MetadataValue,
     readStream: stream.Readable,
     currentPartNumber: number,
-    offset: number
+    offset: number,
+    uploaded: Array<AWS.Part> = []
   ): Promise<number> {
     const size = metadata.file.size
     const promises: Promise<void>[] = []
@@ -401,10 +461,17 @@ export class S3Store extends DataStore {
 
         const acquiredPermit = permit
         const partNumber = currentPartNumber++
+        const chunkOffset = offset
 
         offset += partSize
 
         const isFinalPart = size === offset
+        const isPart = partSize >= this.minPartSize || isFinalPart
+        const part: AWS.Part = {PartNumber: partNumber}
+
+        if (isPart) {
+          uploaded.push(part)
+        }
 
         // biome-ignore lint/suspicious/noAsyncPromiseExecutor: it's fine
         const deferred = new Promise<void>(async (resolve, reject) => {
@@ -415,10 +482,10 @@ export class S3Store extends DataStore {
             readable = fs.createReadStream(path)
             readable.on('error', reject)
 
-            if (partSize >= this.minPartSize || isFinalPart) {
-              await this.uploadPart(metadata, readable, partNumber)
+            if (isPart) {
+              part.ETag = await this.uploadPart(metadata, readable, partNumber)
             } else {
-              await this.uploadIncompletePart(metadata.file.id, readable)
+              await this.uploadIncompletePart(metadata.file.id, readable, chunkOffset)
             }
 
             bytesUploaded += partSize
@@ -631,8 +698,20 @@ export class S3Store extends DataStore {
     const partNumber: number = parts.length > 0 ? parts[parts.length - 1].PartNumber! : 0
     const nextPartNumber = partNumber + 1
 
-    const incompletePart = await this.downloadIncompletePart(id)
+    const partsEnd = calcOffsetFromParts(parts)
+    const incompletePart = await this.downloadIncompletePart(id, partsEnd)
     const requestedOffset = offset
+
+    // The offset was checked against an earlier read. If a late write changed the upload
+    // since, the body would land at the wrong position: let the client read the offset again.
+    if (partsEnd + (incompletePart?.size ?? 0) !== requestedOffset) {
+      if (incompletePart) {
+        fsProm.rm(incompletePart.path, {force: true}).catch(() => {
+          /* ignore */
+        })
+      }
+      throw ERRORS.INVALID_OFFSET
+    }
 
     if (incompletePart) {
       // once the file is on disk, we delete the incomplete part
@@ -649,7 +728,14 @@ export class S3Store extends DataStore {
       src = new MultiStream([incompletePart.createReader({cleanUpOnEnd: true}), src])
     }
 
-    const bytesUploaded = await this.uploadParts(metadata, src, nextPartNumber, offset)
+    const uploaded: Array<AWS.Part> = []
+    const bytesUploaded = await this.uploadParts(
+      metadata,
+      src,
+      nextPartNumber,
+      offset,
+      uploaded
+    )
 
     // The size of the incomplete part should not be counted, because the
     // process of the incomplete part should be fully transparent to the user.
@@ -657,12 +743,25 @@ export class S3Store extends DataStore {
 
     if (metadata.file.size === newOffset) {
       try {
-        const parts = await this.retrieveParts(id)
-        await this.finishMultipartUpload(metadata, parts)
+        // Complete with the parts this write listed and uploaded, not with a new listing:
+        // S3 then refuses a part that a late write replaced, and leaves out one it added.
+        // A subclass whose `uploadParts` does not report its parts gets a new listing.
+        const reported = uploaded.length > 0 || bytesUploaded === 0
+        await this.finishMultipartUpload(
+          metadata,
+          reported ? [...parts, ...uploaded] : await this.retrieveParts(id)
+        )
         await this.completeMetadata(metadata.file)
         await this.clearCache(id)
       } catch (error) {
         log(`[${id}] failed to finish upload`, error)
+        if (isS3Error(error, S3_INVALID_PART_ERROR_CODES)) {
+          // The parts no longer are the ones this upload wrote, so no later request can
+          // complete it with the right content. Removing it makes the client start again.
+          await this.remove(id).catch((removeError) => {
+            log(`[${id}] failed to remove an upload with a changed part`, removeError)
+          })
+        }
         throw error
       }
     }
@@ -700,7 +799,7 @@ export class S3Store extends DataStore {
       })
     }
 
-    const incompletePartSize = await this.getIncompletePartSize(id)
+    const incompletePartSize = await this.getIncompletePartSize(id, offset)
 
     return new Upload({
       ...metadata.file,
