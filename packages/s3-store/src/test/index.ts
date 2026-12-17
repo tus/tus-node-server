@@ -923,6 +923,74 @@ describe('S3DataStore', () => {
 
       assert.deepEqual(await buffer(await b.read(id)), data)
     })
+    // Parts of one request upload at the same time, so one can fail while a later one
+    // is stored. No lock is lost here.
+    describe('a part that fails while a later part of the same request is stored', () => {
+      const KiB = 1024
+
+      // Fails the upload of this part once the part after it is stored.
+      function failPart(store: S3Store, partNumber: number) {
+        const client = clientOf(store)
+        const uploadPart = client.uploadPart.bind(client)
+        const nextStored = deferred()
+        sinon.stub(client, 'uploadPart').callsFake((async (input: {
+          PartNumber: number
+        }) => {
+          if (input.PartNumber === partNumber) {
+            await nextStored.promise
+            throw Object.assign(new Error('socket hang up'), {name: 'TimeoutError'})
+          }
+          const output = await uploadPart(input as never)
+          if (input.PartNumber === partNumber + 1) {
+            nextStored.resolve()
+          }
+          return output
+        }) as never)
+      }
+
+      async function partSizes() {
+        const {Parts = []} = await clientOf(b).listParts({
+          Bucket: bucket,
+          Key: id,
+          UploadId: await uploadId(),
+        })
+        return Object.fromEntries(Parts.map((part) => [part.PartNumber, part.Size]))
+      }
+
+      it('should resume from the missing part', async () => {
+        await start(2 * 6 * MiB + KiB)
+        failPart(a, 2)
+        await assert.rejects(patch(a, data.length), {name: 'TimeoutError'})
+        assert.deepEqual(await partSizes(), {1: 6 * MiB, 3: KiB})
+
+        // Adding up every part gives 6 MiB + 1 KiB, which skips the bytes of part 2.
+        assert.equal((await b.getUpload(id)).offset, 6 * MiB)
+
+        // The client sends 5 MiB, so part 2 is shorter than the one that failed. Part 3
+        // was written for a part 2 of 6 MiB and is emptied first.
+        assert.equal(await patch(b, minPartSize), 6 * MiB + minPartSize)
+        assert.deepEqual(await partSizes(), {1: 6 * MiB, 2: minPartSize, 3: 0})
+        assert.equal((await b.getUpload(id)).offset, 6 * MiB + minPartSize)
+
+        assert.equal(await patch(b, data.length), data.length)
+        assert.equal((await buffer(await b.read(id))).equals(data), true)
+      })
+
+      it('should leave out an emptied part that the upload does not reach', async () => {
+        a = new S3Store({partSize: minPartSize, s3ClientConfig})
+        await start(2 * minPartSize + KiB)
+        failPart(a, 2)
+        await assert.rejects(patch(a, data.length), {name: 'TimeoutError'})
+        assert.deepEqual(await partSizes(), {1: minPartSize, 3: KiB})
+
+        // This instance has larger parts and sends the rest as one part, number 2.
+        assert.equal((await b.getUpload(id)).offset, minPartSize)
+        assert.equal(await patch(b, data.length), data.length)
+
+        assert.equal((await buffer(await b.read(id))).equals(data), true)
+      })
+    })
+
     it('should complete an upload when a subclass does not report the parts it uploads', async () => {
       class Store extends S3Store {
         protected async uploadParts(

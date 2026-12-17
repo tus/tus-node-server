@@ -59,6 +59,18 @@ function calcOffsetFromParts(parts?: Array<AWS.Part>) {
   return parts && parts.length > 0 ? parts.reduce((a, b) => a + (b.Size ?? 0), 0) : 0
 }
 
+// Parts of one request upload at the same time, so one can fail while a later one is stored.
+// The upload then has parts 1 and 3 and no part 2, and S3 would complete it that way. Only
+// the parts before the first missing number hold consecutive bytes of the upload: the offset
+// counts those and the next write continues after them. An empty part counts as missing,
+// see `emptyPartsOutOfOrder`. `parts` is sorted by part number.
+function partsInOrder(parts: Array<AWS.Part>): Array<AWS.Part> {
+  const missing = parts.findIndex(
+    (part, index) => part.PartNumber !== index + 1 || !part.Size
+  )
+  return missing === -1 ? parts : parts.slice(0, missing)
+}
+
 // S3 cannot refuse a write that arrives late, for example from a request that lost the
 // upload lock while its PutObject was still in flight. The incomplete part therefore
 // records the offset of its first byte, and only counts while that is where the parts end.
@@ -430,6 +442,28 @@ export class S3Store extends DataStore {
   }
 
   /**
+   * Parts stored after a missing one hold the bytes for positions that depended on the
+   * size of the missing part. Once that number is written again they would follow it and
+   * count, whatever the size of the new part. S3 cannot delete a part, so they are
+   * replaced by empty ones before anything else is written.
+   */
+  protected async emptyPartsOutOfOrder(
+    metadata: MetadataValue,
+    parts: Array<AWS.Part>
+  ): Promise<void> {
+    const stored = parts.filter((part) => part.Size)
+    if (stored.length === 0) {
+      return
+    }
+    log(`[${metadata.file.id}] emptying ${stored.length} parts after a missing part`)
+    await Promise.all(
+      stored.map((part) =>
+        this.uploadPart(metadata, Buffer.alloc(0), part.PartNumber as number)
+      )
+    )
+  }
+
+  /**
    * Uploads a stream to s3 using multiple parts. `uploaded` is filled with the parts
    * this call uploads, in part number order.
    */
@@ -693,10 +727,10 @@ export class S3Store extends DataStore {
   public async write(src: stream.Readable, id: string, offset: number): Promise<number> {
     // Metadata request needs to happen first
     const metadata = await this.getMetadata(id)
-    const parts = await this.retrieveParts(id)
-    // biome-ignore lint/style/noNonNullAssertion: it's fine
-    const partNumber: number = parts.length > 0 ? parts[parts.length - 1].PartNumber! : 0
-    const nextPartNumber = partNumber + 1
+    const listed = await this.retrieveParts(id)
+    const parts = partsInOrder(listed)
+    await this.emptyPartsOutOfOrder(metadata, listed.slice(parts.length))
+    const nextPartNumber = parts.length + 1
 
     const partsEnd = calcOffsetFromParts(parts)
     const incompletePart = await this.downloadIncompletePart(id, partsEnd)
@@ -744,12 +778,13 @@ export class S3Store extends DataStore {
     if (metadata.file.size === newOffset) {
       try {
         // Complete with the parts this write listed and uploaded, not with a new listing:
-        // S3 then refuses a part that a late write replaced, and leaves out one it added.
+        // S3 then refuses a part that a late write replaced, and leaves out one it added
+        // or one that was emptied and never written again.
         // A subclass whose `uploadParts` does not report its parts gets a new listing.
         const reported = uploaded.length > 0 || bytesUploaded === 0
         await this.finishMultipartUpload(
           metadata,
-          reported ? [...parts, ...uploaded] : await this.retrieveParts(id)
+          reported ? [...parts, ...uploaded] : partsInOrder(await this.retrieveParts(id))
         )
         await this.completeMetadata(metadata.file)
         await this.clearCache(id)
@@ -781,7 +816,7 @@ export class S3Store extends DataStore {
     let offset = 0
 
     try {
-      const parts = await this.retrieveParts(id)
+      const parts = partsInOrder(await this.retrieveParts(id))
       offset = calcOffsetFromParts(parts)
     } catch (error) {
       if (!isS3NotFoundError(error, S3_MISSING_UPLOAD_ERROR_CODES)) {
