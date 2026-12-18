@@ -5,8 +5,8 @@ import {once} from 'node:events'
 import fs from 'node:fs'
 import {createServer, type Server} from 'node:http'
 import type {AddressInfo} from 'node:net'
-import {tmpdir} from 'node:os'
-import {Readable} from 'node:stream'
+import os, {tmpdir} from 'node:os'
+import {PassThrough, Readable} from 'node:stream'
 import {buffer} from 'node:stream/consumers'
 import stream from 'node:stream/promises'
 import {setTimeout as sleep} from 'node:timers/promises'
@@ -645,8 +645,17 @@ describe('S3DataStore', () => {
     const failingStream = new Readable({
       read() {
         if (bytesEmitted >= 6 * 1024 * 1024) {
-          // Fail after emitting 6MB (partway through second chunk)
-          this.destroy()
+          // Fail after emitting 6MB (partway through second chunk), once the first
+          // chunk is with its upload. A chunk that is still being written when the
+          // stream fails is not uploaded.
+          const fail = () => {
+            if (uploadPartStub.called) {
+              this.destroy()
+            } else {
+              setImmediate(fail)
+            }
+          }
+          fail()
         } else {
           const chunk = Buffer.alloc(1024 * 1024)
           bytesEmitted += chunk.length
@@ -1347,8 +1356,11 @@ describe('S3DataStore', () => {
       sinon.restore()
     })
 
-    function createStore() {
+    function createStore(
+      options: Partial<ConstructorParameters<typeof S3Store>[0]> = {}
+    ) {
       return new S3Store({
+        ...options,
         s3ClientConfig: {
           bucket: 'test-bucket',
           region: 'us-east-1',
@@ -1408,6 +1420,122 @@ describe('S3DataStore', () => {
         await sleep(20)
       }
       assert.equal(fs.existsSync(tmpPath), false)
+    })
+
+    // The request can fail while the store prepares the next chunk of its body.
+    describe('a request stream that fails between two chunks', () => {
+      let directory: string
+
+      async function until(condition: () => boolean) {
+        for (let attempt = 0; attempt < 400 && !condition(); attempt++) {
+          await sleep(5)
+        }
+        assert.equal(condition(), true)
+      }
+
+      function semaphoreOf(store: S3Store) {
+        // @ts-expect-error protected property
+        return store.partUploadSemaphore
+      }
+
+      beforeEach(() => {
+        directory = fs.mkdtempSync(path.join(tmpdir(), 'tus-s3-store-'))
+        sinon.stub(os, 'tmpdir').returns(directory)
+      })
+
+      afterEach(() => {
+        sinon.restore()
+        fs.rmSync(directory, {recursive: true, force: true})
+      })
+
+      it('gives back a permit that is granted after the request stream failed', async () => {
+        const store = createStore({maxConcurrentPartUploads: 1})
+        const semaphore = semaphoreOf(store)
+        const held = await semaphore.acquire()
+        const acquire = sinon.spy(semaphore, 'acquire')
+        const source = new PassThrough()
+        // @ts-expect-error protected method
+        const upload: Promise<number> = store.uploadParts(metadata, source, 1, 0)
+        upload.catch(() => {})
+        source.write(Buffer.alloc(1024))
+        await until(() => acquire.callCount === 1)
+
+        source.destroy(new Error('aborted'))
+        await assert.rejects(upload, /aborted/)
+        await held.release()
+
+        // The permit went to the upload that is gone. Without giving it back, no other
+        // upload on this instance gets one.
+        const permit = await Promise.race([semaphore.acquire(), sleep(2000)])
+        assert.notEqual(permit, undefined)
+        assert.deepEqual(fs.readdirSync(directory), [])
+      })
+
+      it('removes a chunk file that opens after the request stream failed', async () => {
+        const store = createStore()
+        const source = Readable.from(
+          (async function* () {
+            yield Buffer.alloc(1024)
+            throw new Error('aborted')
+          })()
+        )
+
+        await assert.rejects(
+          // @ts-expect-error protected method
+          store.uploadParts(metadata, source, 1, 0),
+          /aborted/
+        )
+
+        await until(() => fs.readdirSync(directory).length === 0)
+        const permit = await Promise.race([semaphoreOf(store).acquire(), sleep(2000)])
+        assert.notEqual(permit, undefined)
+      })
+
+      it('keeps the permit of a part that is still uploading', async () => {
+        const store = createStore({
+          partSize: 4,
+          minPartSize: 4,
+          maxConcurrentPartUploads: 1,
+        })
+        const semaphore = semaphoreOf(store)
+        const acquire = sinon.spy(semaphore, 'acquire')
+        let finishPart = (_etag: string) => {}
+        const part = new Promise<string>((resolve) => {
+          finishPart = resolve
+        })
+        // @ts-expect-error protected method
+        const uploadPart = sinon.stub(store, 'uploadPart').returns(part)
+        const source = new PassThrough()
+        const upload: Promise<number> = store
+          // @ts-expect-error protected method
+          .uploadParts(
+            {...metadata, file: new Upload({id: 'upload-id', size: 100, offset: 0})},
+            source,
+            1,
+            0
+          )
+        upload.catch(() => {})
+        // 4 bytes for part 1, which takes the only permit. The fifth byte waits for one.
+        source.write(Buffer.from('12345'))
+        await until(() => uploadPart.callCount === 1 && acquire.callCount === 2)
+
+        source.destroy(new Error('aborted'))
+        await sleep(20)
+        let granted = false
+        const next = semaphore.acquire().then((permit) => {
+          granted = true
+          return permit
+        })
+        await sleep(20)
+        // Part 1 is still uploading.
+        assert.equal(granted, false)
+
+        finishPart('etag')
+        await assert.rejects(upload, /aborted/)
+        const permit = await Promise.race([next, sleep(2000)])
+        assert.notEqual(permit, undefined)
+        await until(() => fs.readdirSync(directory).length === 0)
+      })
     })
 
     it('removes the downloaded incomplete part when emptying a part fails', async () => {

@@ -518,7 +518,14 @@ export class S3Store extends DataStore {
       directory: os.tmpdir(),
     })
       .on('beforeChunkStarted', async () => {
-        permit = await this.partUploadSemaphore.acquire()
+        const acquired = await this.partUploadSemaphore.acquire()
+        // The stream can fail while this waits. `chunkError` was emitted before the
+        // permit existed, so it is given back here.
+        if (splitterStream.destroyed) {
+          await acquired.release()
+          return
+        }
+        permit = acquired
       })
       .on('chunkStarted', (filepath) => {
         pendingChunkFilepath = filepath
@@ -526,7 +533,10 @@ export class S3Store extends DataStore {
       .on('chunkFinished', ({path, size: partSize}) => {
         pendingChunkFilepath = null
 
+        // The upload of this chunk holds the permit from here on. `chunkError` must not
+        // release it while the part is still uploading.
         const acquiredPermit = permit
+        permit = undefined
         const partNumber = currentPartNumber++
         const chunkOffset = offset
 
