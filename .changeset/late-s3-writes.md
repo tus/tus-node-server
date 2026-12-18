@@ -18,3 +18,8 @@ part number missing, so the store now checks for both itself.
 - Parts count up to the first missing part number. A part can be missing when it failed
   while a later part of the same request was stored. The parts after it are replaced by
   empty parts before the next write, so the upload resumes from the missing part.
+- A write that resumes from an incomplete part no longer deletes it first. It stays in S3
+  until the request has stored the data that replaces it, so a write that fails leaves the
+  offset where the client was told it is. The new incomplete part is stored once every
+  part of the request is. Incomplete parts without the metadata are deleted first, as
+  before.

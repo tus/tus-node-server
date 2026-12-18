@@ -88,8 +88,9 @@ function incompletePartStartsAt(
 }
 
 // Filled by `getIncompletePart`. `stale` is set when there is an incomplete part that
-// does not count, and that was therefore not returned.
-type IncompletePartState = {stale?: boolean}
+// does not count, and that was therefore not returned. `stamped` is set when the one it
+// returns records its offset.
+type IncompletePartState = {stale?: boolean; stamped?: boolean}
 
 const S3_NOT_FOUND_ERROR_CODES = new Set(['NotFound', 'NoSuchKey', 'NoSuchUpload'])
 // Excludes `NotFound`, which the AWS SDK also assigns to any 404 without an S3 error code.
@@ -321,7 +322,7 @@ export class S3Store extends DataStore {
   protected async downloadIncompletePart(
     id: string,
     offset?: number,
-    state?: IncompletePartState
+    state: IncompletePartState = {}
   ) {
     const incompletePart = await this.getIncompletePart(id, offset, state)
 
@@ -370,6 +371,9 @@ export class S3Store extends DataStore {
 
       return {
         size: incompletePartSize,
+        // Whether it records its offset. One that does cannot be counted next to a part
+        // that holds its bytes.
+        stamped: state.stamped === true,
         path: filePath,
         createReader: createReadStream,
       }
@@ -406,6 +410,7 @@ export class S3Store extends DataStore {
         state.stale = true
         return undefined
       }
+      state.stamped = data.Metadata?.[INCOMPLETE_PART_OFFSET] !== undefined
 
       return body
     } catch (error) {
@@ -529,7 +534,9 @@ export class S3Store extends DataStore {
 
         const isFinalPart = size === offset
         const isPart = partSize >= this.minPartSize || isFinalPart
-        const part: AWS.Part = {PartNumber: partNumber}
+        const part: AWS.Part = {PartNumber: partNumber, Size: partSize}
+        // The part uploads of this request, which all started before this chunk.
+        const earlier = isPart ? [] : promises.slice()
 
         if (isPart) {
           uploaded.push(part)
@@ -547,6 +554,10 @@ export class S3Store extends DataStore {
             if (isPart) {
               part.ETag = await this.uploadPart(metadata, readable, partNumber)
             } else {
+              // The incomplete part is the last chunk, and it replaces the one this
+              // request resumed from. It is stored only once every part before it is, so
+              // that the upload still has the bytes it had if one of them fails.
+              await Promise.all(earlier)
               await this.uploadIncompletePart(metadata.file.id, readable, chunkOffset)
             }
 
@@ -781,8 +792,16 @@ export class S3Store extends DataStore {
       await this.emptyPartsOutOfOrder(metadata, listed.slice(parts.length))
 
       if (incompletePart) {
-        // once the file is on disk, we delete the incomplete part
-        await this.deleteIncompletePart(id)
+        // A stamped incomplete part stays in S3 while its bytes are sent again. Until they
+        // are stored it is the only copy of bytes the client was told are safe, so a write
+        // that fails must leave it there. It cannot be counted twice: once a part holds
+        // its bytes, the parts end past its stamp and it no longer counts.
+        //
+        // One without a stamp would be counted next to that part, so it is deleted once
+        // the file is on disk.
+        if (!incompletePart.stamped) {
+          await this.deleteIncompletePart(id)
+        }
       } else if (state.stale) {
         // This write may not store an incomplete part of its own to replace it.
         log(`[${id}] removing an incomplete part that does not start at ${partsEnd}`)
@@ -812,6 +831,14 @@ export class S3Store extends DataStore {
       offset,
       uploaded
     )
+
+    // The write ended on a part, so no new incomplete part replaced the one it resumed
+    // from. The stamp already keeps that one from counting.
+    if (incompletePart?.stamped && bytesUploaded === calcOffsetFromParts(uploaded)) {
+      await this.deleteIncompletePart(id).catch((error) => {
+        log(`[${id}] failed to remove a stale incomplete part`, error)
+      })
+    }
 
     // The size of the incomplete part should not be counted, because the
     // process of the incomplete part should be fully transparent to the user.
