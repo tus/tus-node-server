@@ -329,12 +329,40 @@ export class Server extends EventEmitter {
     return http.createServer(this.handle.bind(this)).listen(...args)
   }
 
+  /**
+   * Deletes expired uploads and returns how many. Takes the lock of every expired upload,
+   * so a request that is still writing to it is asked to stop, like when another request
+   * needs the lock. An upload that finishes first, or that stays locked, is kept.
+   */
   cleanUpExpiredUploads(): Promise<number> {
     if (!this.datastore.hasExtension('expiration')) {
       throw ERRORS.UNSUPPORTED_EXPIRATION_EXTENSION
     }
 
-    return this.datastore.deleteExpired()
+    const {locker} = this.options
+    if (typeof locker === 'function') {
+      // The locker depends on a request, which cleanup does not have.
+      return this.datastore.deleteExpired()
+    }
+
+    return this.datastore.deleteExpired(async (id, callback) => {
+      const lock = (await locker).newLock(id)
+      try {
+        await lock.lock(new AbortController().signal, () => {})
+      } catch (error) {
+        if (error === ERRORS.ERR_LOCK_TIMEOUT) {
+          log(`cleanUpExpiredUploads: skipped ${id} because it is locked`)
+          return
+        }
+        throw error
+      }
+
+      try {
+        await callback()
+      } finally {
+        await lock.unlock()
+      }
+    })
   }
 
   protected createContext(): CancellationContext {

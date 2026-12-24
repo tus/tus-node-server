@@ -526,6 +526,72 @@ describe('S3DataStore', () => {
     }
   })
 
+  it('should keep an upload that finishes while cleanup waits for its lock', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 1})
+    const upload = new Upload({
+      id: shared.testId('finishing-upload'),
+      size: 10,
+      offset: 0,
+    })
+    await store.create(upload)
+    await store.getUpload(upload.id) // caches the metadata
+    // @ts-expect-error protected property
+    const uploadId = (await store.cache.get(upload.id))?.['upload-id']
+    assert.ok(uploadId)
+    // @ts-expect-error protected property
+    sinon.stub(store.client, 'listMultipartUploads').resolves({
+      Uploads: [{Key: upload.id, UploadId: uploadId, Initiated: new Date(0)}],
+    })
+
+    try {
+      const deleted = await store.deleteExpired(async (id, callback) => {
+        await store.write(Readable.from(Buffer.alloc(10)), id, 0)
+        await callback()
+      })
+
+      assert.equal(deleted, 0)
+      // A new store has no cached metadata, so this needs the `.info` object.
+      const uncached = new S3Store({s3ClientConfig})
+      assert.equal((await uncached.getUpload(upload.id)).offset, 10)
+      assert.equal((await buffer(await uncached.read(upload.id))).byteLength, 10)
+    } finally {
+      await store.remove(upload.id).catch(() => {})
+    }
+  })
+
+  it('should not abort an expired upload if its metadata can not be deleted', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 1})
+    // @ts-expect-error protected property
+    const client = store.client
+    sinon.stub(client, 'listMultipartUploads').resolves({
+      Uploads: [{Key: 'expired', UploadId: 'upload-id', Initiated: new Date(0)}],
+    })
+    sinon.stub(client, 'listParts').resolves({})
+    // S3 answers with 200, even if it could not delete every object.
+    sinon.stub(client, 'deleteObjects').resolves({
+      Errors: [{Key: 'expired.info', Code: 'InternalError'}],
+    })
+    const abort = sinon.stub(client, 'abortMultipartUpload').resolves({})
+
+    await assert.rejects(store.deleteExpired(), /expired\.info \(InternalError\)/)
+    assert.equal(abort.called, false)
+  })
+
+  it('should not delete an expired upload it does not get the lock for', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 1})
+    // @ts-expect-error protected property
+    const client = store.client
+    sinon.stub(client, 'listMultipartUploads').resolves({
+      Uploads: [{Key: 'locked', UploadId: 'upload-id', Initiated: new Date(0)}],
+    })
+    const deleteObjects = sinon.stub(client, 'deleteObjects').resolves({})
+    const abort = sinon.stub(client, 'abortMultipartUpload').resolves({})
+
+    assert.equal(await store.deleteExpired(async () => {}), 0)
+    assert.equal(deleteObjects.called, false)
+    assert.equal(abort.called, false)
+  })
+
   it('should tolerate missing file cache entries during expiration cleanup', async () => {
     const directory = await fs.promises.mkdtemp(path.join(tmpdir(), 'tus-expired-cache-'))
     const cache = new FileKvStore<MetadataValue>(directory)
@@ -541,6 +607,7 @@ describe('S3DataStore', () => {
     sinon.stub(client, 'listMultipartUploads').resolves({
       Uploads: [{Key: 'expired', UploadId: 'upload-id', Initiated: new Date(0)}],
     })
+    sinon.stub(client, 'listParts').resolves({})
     sinon.stub(client, 'deleteObjects').resolves({Deleted: [{Key: 'expired.info'}]})
     sinon.stub(client, 'abortMultipartUpload').resolves({})
 
@@ -563,6 +630,7 @@ describe('S3DataStore', () => {
     sinon.stub(client, 'listMultipartUploads').resolves({
       Uploads: [{Key: 'expired', UploadId: 'upload-id', Initiated: new Date(0)}],
     })
+    sinon.stub(client, 'listParts').resolves({})
     sinon.stub(client, 'deleteObjects').resolves({})
     sinon.stub(client, 'abortMultipartUpload').resolves({})
     sinon.stub(cache, 'delete').rejects(error)
