@@ -11,6 +11,8 @@ import {Server} from '@tus/server'
 import {DataStore, ERRORS, EVENTS, Metadata, TUS_RESUMABLE, Upload} from '@tus/utils'
 import httpMocks from 'node-mocks-http'
 import sinon from 'sinon'
+import type {ServerRequest} from 'srvx'
+import {NodeRequest, sendNodeResponse} from 'srvx/node'
 import request from 'supertest'
 import Throttle from 'throttle'
 
@@ -404,17 +406,272 @@ describe('Server', () => {
       request(listener).get('/').set('Tus-Resumable', TUS_RESUMABLE).expect(404, {}, done)
     })
 
-    it.skip('should allow overriding the HTTP method', (done) => {
-      const req = httpMocks.createRequest({
-        headers: {'x-http-method-override': 'OPTIONS'},
-        method: 'GET',
+    it('should allow overriding the HTTP method', async () => {
+      const {headers} = await request(listener)
+        .post('/test/output')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Length', '5')
+        .expect(201)
+      const path = new URL(headers.location, 'http://localhost').pathname
+
+      await request(listener)
+        .post(path)
+        .set('X-HTTP-Method-Override', 'PATCH')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Offset', '0')
+        .set('Content-Type', 'application/offset+octet-stream')
+        .send('hello')
+        .expect(204)
+        .expect('Upload-Offset', '5')
+
+      await request(listener)
+        .post(path)
+        .set('X-HTTP-Method-Override', 'DELETE')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .expect(204)
+      await request(listener).head(path).set('Tus-Resumable', TUS_RESUMABLE).expect(404)
+    })
+
+    it('should show the overriding HTTP method to hooks', async () => {
+      const methods: string[] = []
+      const hookServer = new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+        onIncomingRequest: async (req) => {
+          methods.push(req.method, `copy ${req.clone().method}`)
+        },
+        onUploadFinish: async (req) => {
+          methods.push(`finish ${req.method}`)
+          return {}
+        },
+      })
+      const send = (url: string, headers: Record<string, string>, body?: string) =>
+        hookServer.handleWeb(
+          new Request(url, {
+            method: 'POST',
+            headers: {'Tus-Resumable': TUS_RESUMABLE, ...headers},
+            body,
+          })
+        )
+
+      const created = await send('http://localhost/files', {'Upload-Defer-Length': '1'})
+      assert.equal(created.status, 201)
+      const patched = await send(
+        created.headers.get('Location') as string,
+        {
+          'X-HTTP-Method-Override': 'PATCH',
+          'Upload-Offset': '0',
+          'Upload-Length': '5',
+          'Content-Type': 'application/offset+octet-stream',
+        },
+        'hello'
+      )
+      assert.equal(patched.status, 204)
+      assert.equal(patched.headers.get('Upload-Offset'), '5')
+      assert.deepEqual(methods, [
+        'POST',
+        'copy POST',
+        'PATCH',
+        'copy PATCH',
+        'finish PATCH',
+      ])
+    })
+
+    it('should keep the platform context when overriding the HTTP method', async () => {
+      const seen: unknown[] = []
+      const hookServer = new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+        onIncomingRequest: async (req) => {
+          const platformReq = req as PlatformRequest
+          platformReq.context = {user: 'changed'}
+          seen.push(req.clone().method, platformReq.cookies, platformReq.context)
+        },
+      })
+      // Like NextRequest, which has getters on its prototype
+      class PlatformRequest extends Request {
+        context = {user: 'original'}
+        get cookies() {
+          return this.headers.get('cookie')
+        }
+      }
+      const req = new PlatformRequest('http://localhost/files/unknown', {
+        method: 'POST',
+        headers: {
+          'Tus-Resumable': TUS_RESUMABLE,
+          'X-HTTP-Method-Override': 'DELETE',
+          cookie: 'a=b',
+        },
       })
 
-      // @ts-expect-error todo
-      const res = new http.ServerResponse({method: 'OPTIONS'})
-      server.handle(req, res)
-      assert.equal(req.method, 'OPTIONS')
-      done()
+      const res = await hookServer.handleWeb(req)
+      assert.equal(res.status, 404)
+      assert.deepEqual(seen, ['DELETE', 'a=b', {user: 'changed'}])
+    })
+
+    it('should allow cloning a proxied request when overriding the HTTP method', async () => {
+      const seen: unknown[] = []
+      const hookServer = new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+        onIncomingRequest: async (req) => {
+          const clone = req.clone()
+          seen.push(req.method, clone.method, clone.clone().method, await clone.text())
+        },
+      })
+      // Like the App Router of Next.js
+      const wrap = (req: Request): Request =>
+        new Proxy(req, {
+          get(target, name) {
+            if (name === 'clone') return () => wrap(target.clone())
+            const value = Reflect.get(target, name, target)
+            return typeof value === 'function' ? value.bind(target) : value
+          },
+        })
+      const headers = {'Tus-Resumable': TUS_RESUMABLE}
+      const created = await hookServer.handleWeb(
+        wrap(
+          new Request('http://localhost/files', {
+            method: 'POST',
+            headers: {...headers, 'Upload-Length': '5'},
+          })
+        )
+      )
+
+      const res = await hookServer.handleWeb(
+        wrap(
+          new Request(created.headers.get('Location') as string, {
+            method: 'POST',
+            headers: {
+              ...headers,
+              'X-HTTP-Method-Override': 'PATCH',
+              'Upload-Offset': '0',
+              'Content-Type': 'application/offset+octet-stream',
+            },
+            body: 'hello',
+          })
+        )
+      )
+      assert.equal(res.status, 204)
+      assert.equal(res.headers.get('Upload-Offset'), '5')
+      assert.deepEqual(seen.slice(4), ['PATCH', 'PATCH', 'PATCH', 'hello'])
+    })
+
+    it('should keep the connection usable after rejecting an overridden request', async () => {
+      const agent = new http.Agent({keepAlive: true, maxSockets: 1})
+      const httpServer = server.listen({host: '127.0.0.1', port: 0})
+      await new Promise((resolve) => httpServer.once('listening', resolve))
+      const {port} = httpServer.address() as AddressInfo
+      const send = (method: string, headers: http.OutgoingHttpHeaders, body?: Buffer) =>
+        new Promise<{status?: number; reused: boolean}>((resolve, reject) => {
+          const req = http.request(
+            {agent, host: '127.0.0.1', port, method, path: '/test/output/file', headers},
+            (res) => {
+              res.resume()
+              res.on('end', () =>
+                resolve({status: res.statusCode, reused: req.reusedSocket})
+              )
+            }
+          )
+          req.on('error', reject)
+          req.end(body)
+        })
+
+      try {
+        const rejected = await send(
+          'POST',
+          {
+            'Tus-Resumable': TUS_RESUMABLE,
+            'X-HTTP-Method-Override': 'PATCH',
+            'Upload-Offset': '0',
+            'Content-Type': 'text/plain',
+          },
+          Buffer.alloc(1024 * 1024)
+        )
+        assert.equal(rejected.status, 400)
+        const next = await send('HEAD', {'Tus-Resumable': TUS_RESUMABLE})
+        assert.deepEqual(next, {status: 404, reused: true})
+      } finally {
+        agent.destroy()
+        httpServer.close()
+      }
+    })
+
+    it('should override the HTTP method of a Node.js request that was already read', async () => {
+      const seen: unknown[] = []
+      const hookServer = new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+        onIncomingRequest: async (req) => {
+          seen.push(
+            req.method,
+            req.clone().method,
+            Boolean((req as ServerRequest).runtime?.node)
+          )
+        },
+      })
+      const httpServer = http.createServer(async (req, res) => {
+        const webRequest = new NodeRequest({req, res})
+        // This makes srvx create the underlying web request, with the original method.
+        assert.equal(webRequest.bodyUsed, false)
+        await sendNodeResponse(res, await hookServer.handleWeb(webRequest))
+      })
+
+      const {headers} = await request(httpServer)
+        .post('/files')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Length', '5')
+        .expect(201)
+      await request(httpServer)
+        .post(new URL(headers.location, 'http://localhost').pathname)
+        .set('X-HTTP-Method-Override', 'PATCH')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Offset', '0')
+        .set('Content-Type', 'application/offset+octet-stream')
+        .send('hello')
+        .expect(204)
+        .expect('Upload-Offset', '5')
+      assert.deepEqual(seen, ['POST', 'POST', true, 'PATCH', 'PATCH', true])
+    })
+
+    it('should 404 an unknown overriding HTTP method', async () => {
+      for (const method of ['TRACE', 'PATCH, PATCH', 'constructor']) {
+        const headers = {'Tus-Resumable': TUS_RESUMABLE, 'X-HTTP-Method-Override': method}
+        await request(listener).post('/test/output/file').set(headers).expect(404)
+        const res = await server.handleWeb(
+          new Request('http://localhost/test/output/file', {method: 'POST', headers})
+        )
+        assert.equal(res.status, 404)
+      }
+    })
+
+    it('should read the body of a GET request that is overridden with PATCH', async () => {
+      const {headers} = await request(listener)
+        .post('/test/output')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Length', '5')
+        .expect(201)
+
+      await request(listener)
+        .get(new URL(headers.location, 'http://localhost').pathname)
+        .set('X-HTTP-Method-Override', 'PATCH')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Offset', '0')
+        .set('Content-Type', 'application/offset+octet-stream')
+        .send('hello')
+        .expect(204)
+        .expect('Upload-Offset', '5')
+    })
+
+    it('should validate the request as the overriding HTTP method', async () => {
+      await request(listener)
+        .post('/test/output/file')
+        .set('X-HTTP-Method-Override', 'PATCH')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Offset', '0')
+        .set('Content-Type', 'text/plain')
+        .send('hello')
+        .expect(400, 'Invalid content-type\n')
     })
 
     it('should return a wildcard origin if allowedOrigins is undefined', async () => {
