@@ -371,6 +371,42 @@ describe('PostHandler', () => {
         assert.equal(upload.size, 1024)
       })
 
+      it('should accept an onUploadCreate hook that returns nothing', async () => {
+        const store = sinon.createStubInstance(DataStore)
+        const onUploadCreate = sinon.spy(async () => {})
+        const handler = new PostHandler(store, {...options, onUploadCreate})
+        const req = new Request('https://example.com/test/output', {
+          headers: {'upload-length': '1024', 'upload-metadata': 'foo YmFy'},
+        })
+
+        const res = await handler.send(req, context)
+
+        assert.equal(res.status, 201)
+        assert.equal(onUploadCreate.calledOnce, true)
+        assert.deepEqual(store.create.firstCall.args[0].metadata, {foo: 'bar'})
+      })
+
+      for (const size of [0, 1024]) {
+        const scenario = size === 0 ? 'an empty file' : 'creation-with-upload'
+
+        it(`should accept an onUploadFinish hook that returns nothing for ${scenario}`, async () => {
+          const store = sinon.createStubInstance(DataStore)
+          store.write.resolves(size)
+          const onUploadFinish = sinon.spy(async () => {})
+          const handler = new PostHandler(store, {...options, onUploadFinish})
+          const headers = new Headers({'upload-length': size.toString()})
+          if (size > 0) {
+            headers.set('content-type', 'application/offset+octet-stream')
+          }
+          const req = new Request('https://example.com/test/output', {headers})
+
+          const res = await handler.send(req, context)
+
+          assert.equal(res.status, 201)
+          assert.equal(onUploadFinish.calledOnce, true)
+        })
+      }
+
       it('should let onUploadFinish override response headers without mutating them', async () => {
         const store = sinon.createStubInstance(DataStore)
         store.write.resolves(0)

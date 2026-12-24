@@ -96,7 +96,7 @@ export class PostHandler extends BaseHandler {
     if (this.options.onUploadCreate) {
       try {
         const patch = await this.options.onUploadCreate(req, upload)
-        if (patch.metadata) {
+        if (patch?.metadata) {
           upload.metadata = patch.metadata
         }
       } catch (error) {
@@ -147,9 +147,9 @@ export class PostHandler extends BaseHandler {
     if (isFinal && this.options.onUploadFinish) {
       try {
         const patch = await this.options.onUploadFinish(req, upload)
-        if (patch.status_code) responseData.status = patch.status_code
-        if (patch.body) responseData.body = patch.body
-        if (patch.headers)
+        if (patch?.status_code) responseData.status = patch.status_code
+        if (patch?.body) responseData.body = patch.body
+        if (patch?.headers)
           responseData.headers = Object.assign(responseData.headers, patch.headers)
       } catch (error) {
         log(`onUploadFinish: ${error.body}`)
