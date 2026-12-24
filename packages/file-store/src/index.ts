@@ -84,6 +84,13 @@ export class FileStore extends DataStore {
   }
 
   async remove(file_id: string): Promise<void> {
+    // `FileConfigstore` keeps the metadata of `<id>` in `<id>.json` next to the upload, so
+    // only remove such a path when it is an upload itself. This matches anywhere and
+    // ignores case because some file systems resolve `<id>.JSON` or `<id>.json.` to it too.
+    if (/\.json/i.test(file_id) && !(await this.configstore.get(file_id))) {
+      throw ERRORS.FILE_NOT_FOUND
+    }
+
     try {
       await fsProm.unlink(this.resolve(file_id))
     } catch (error) {
