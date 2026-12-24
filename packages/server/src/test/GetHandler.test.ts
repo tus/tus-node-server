@@ -181,6 +181,25 @@ describe('GetHandler', () => {
         contentDisposition: 'attachment; filename="pet.png"',
       })
     })
+
+    for (const [name, filetype, contentType] of [
+      ['a quoted parameter', 'text/plain; a="b.c"', 'text/plain; a="b.c"'],
+      [
+        'an unterminated quoted parameter',
+        `text/plain;a="${'.'.repeat(5000)}`,
+        'application/octet-stream',
+      ],
+    ]) {
+      it(`should handle a filetype with ${name}`, () => {
+        const handler = new GetHandler(sinon.stub(new DataStore()), serverOptions)
+        const upload = new Upload({id: '1234', offset: 1, size: 1, metadata: {filetype}})
+
+        assert.deepEqual(handler.filterContentType(upload), {
+          contentType,
+          contentDisposition: 'attachment',
+        })
+      })
+    }
   })
 
   describe('quote', () => {
