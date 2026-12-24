@@ -763,6 +763,36 @@ describe('S3DataStore', () => {
       }
       assert.equal(fs.existsSync(tmpPath), false)
     })
+
+    for (const failDuring of ['getIncompletePart', 'deleteIncompletePart'] as const) {
+      it(`rejects when the source fails during ${failDuring}`, async () => {
+        const store = createStore()
+        const src = new StreamLimiter(5)
+        const failSource = async () => {
+          const failed = once(src, 'close').catch(() => {})
+          src.on('error', () => {})
+          src.write(Buffer.alloc(10))
+          await failed
+        }
+        // @ts-expect-error protected method
+        sinon.stub(store, 'getMetadata').resolves(metadata)
+        // @ts-expect-error protected method
+        sinon.stub(store, 'retrieveParts').resolves([])
+        // @ts-expect-error protected method
+        sinon.stub(store, 'getIncompletePart').callsFake(async () => {
+          if (failDuring === 'getIncompletePart') await failSource()
+          return Readable.from([Buffer.alloc(1024)])
+        })
+        const deleteIncompletePart = sinon
+          // @ts-expect-error protected method
+          .stub(store, 'deleteIncompletePart')
+          .callsFake(failSource)
+
+        await assert.rejects(store.write(src, 'upload-id', 1024), {status_code: 413})
+        // The stored bytes must survive when the source had already failed.
+        assert.equal(deleteIncompletePart.called, failDuring === 'deleteIncompletePart')
+      })
+    }
   })
 
   shared.shouldHaveStoreMethods()
