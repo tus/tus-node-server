@@ -1,7 +1,5 @@
-import {Readable} from 'node:stream'
 import {BaseHandler} from './BaseHandler.js'
 import {type CancellationContext, ERRORS, type Upload} from '@tus/utils'
-import {FastResponse} from 'srvx/node'
 
 import type {RouteHandler} from '../types.js'
 
@@ -62,8 +60,7 @@ export class GetHandler extends BaseHandler {
   async send(
     req: Request,
     context: CancellationContext,
-    headers = new Headers(),
-    useNodeResponse = false
+    headers = new Headers()
   ): Promise<Response> {
     const path = new URL(req.url).pathname
     const handler = this.paths.get(path)
@@ -100,13 +97,6 @@ export class GetHandler extends BaseHandler {
       headers.set('Content-Length', stats.offset.toString())
       headers.set('Content-Type', contentType)
       headers.set('Content-Disposition', contentDisposition)
-      // srvx waits for a Node stream to become readable before sending success headers.
-      if (useNodeResponse && fileStream instanceof Readable) {
-        // A datastore stream can fail while the lock is being released. The stream
-        // stays destroyed, so srvx will send its error response when it takes over.
-        fileStream.once('error', () => {})
-        return new FastResponse(fileStream, {headers, status: 200})
-      }
       return new Response(fileStream, {headers, status: 200})
     } finally {
       await lock.unlock()
