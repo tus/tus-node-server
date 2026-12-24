@@ -783,10 +783,12 @@ describe('S3DataStore', () => {
           if (failDuring === 'getIncompletePart') await failSource()
           return Readable.from([Buffer.alloc(1024)])
         })
-        const deleteIncompletePart = sinon
-          // @ts-expect-error protected method
-          .stub(store, 'deleteIncompletePart')
-          .callsFake(failSource)
+        const deleteIncompletePart = sinon.fake(failSource)
+        sinon.replace(
+          store,
+          'deleteIncompletePart' as never,
+          deleteIncompletePart as never
+        )
 
         await assert.rejects(store.write(src, 'upload-id', 1024), {status_code: 413})
         // The stored bytes must survive when the source had already failed.
