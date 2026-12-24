@@ -1,4 +1,5 @@
 import assert from 'node:assert'
+import {setTimeout as sleep} from 'node:timers/promises'
 import sinon from 'sinon'
 import {ERRORS, MemoryLocker} from '@tus/server'
 
@@ -115,7 +116,52 @@ describe('MemoryLocker', () => {
       assert(e === ERRORS.ERR_LOCK_TIMEOUT, `error returned is not correct ${e}`)
     }
 
-    assert(cancel.callCount > 1, `calls count dont match ${cancel.callCount} !== 1`)
+    assert(cancel.callCount === 1, `calls count dont match ${cancel.callCount} !== 1`)
     assert(cancel2.callCount === 0, `calls count dont match ${cancel.callCount} !== 1`)
+  })
+
+  it('asks each holder once and hands the lock to one waiter at a time', async () => {
+    const locker = new MemoryLocker({acquireLockTimeout: 5000})
+    const lockId = 'upload-id-1'
+    const {signal} = new AbortController()
+    const requests: number[] = []
+    let holders = 0
+
+    const hold = async (index: number) => {
+      const lock = locker.newLock(lockId)
+      requests[index] = 0
+      await lock.lock(signal, () => {
+        requests[index]++
+      })
+      holders++
+      assert.equal(holders, 1)
+      await sleep(50)
+      holders--
+      await lock.unlock()
+    }
+
+    await Promise.all([hold(0), hold(1), hold(2)])
+
+    // Two waiters ask the first holder, one asks the second, nobody asks the third.
+    assert.deepEqual(requests, [2, 1, 0])
+    assert.equal(locker.locks.size, 0)
+  })
+
+  it('does not take a lock that is released after the waiter gave up', async () => {
+    const locker = new MemoryLocker({acquireLockTimeout: 20})
+    const lockId = 'upload-id-1'
+    const {signal} = new AbortController()
+    const holder = locker.newLock(lockId)
+    await holder.lock(signal, () => {})
+
+    await assert.rejects(
+      locker.newLock(lockId).lock(signal, () => {}),
+      (error) => error === ERRORS.ERR_LOCK_TIMEOUT
+    )
+    assert.equal(locker.locks.get(lockId)?.waiters.size, 0)
+    await holder.unlock()
+    await sleep(0)
+
+    assert.equal(locker.locks.size, 0)
   })
 })
