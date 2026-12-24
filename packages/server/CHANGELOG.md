@@ -1,5 +1,15 @@
 # @tus/server
 
+## 2.4.8
+
+### Patch Changes
+
+- a1dbaa6: Document that `onIncomingRequest` is not invoked for custom routes added with `server.get()`.
+- 8283bfb: Reject a PATCH whose offset plus Content-Length exceeds its newly declared upload length before persisting that declaration.
+- 8b742fd: Simplify the regular expression that validates the `filetype` metadata of an upload. It accepts the same values as before.
+- Updated dependencies [7f95d32]
+  - @tus/utils@0.7.4
+
 ## 2.4.7
 
 ### Patch Changes
