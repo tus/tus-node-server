@@ -108,6 +108,10 @@ export class StreamSplitter extends stream.Writable {
 
     await this.fileHandle.close()
 
+    // A chunk is not handed over once the stream is destroyed. `_handleError` may have
+    // cleared its path already, and a listener would start work for a stream that failed.
+    this._throwIfDestroyed()
+
     await this.emitEvent('chunkFinished', {
       path: this.currentChunkPath,
       size: this.currentChunkSize,
@@ -132,11 +136,37 @@ export class StreamSplitter extends stream.Writable {
       `${this.filenameTemplate}-${this.part}`
     )
     await this.emitEvent('beforeChunkStarted', currentChunkPath)
+    // The stream can be destroyed while a listener waits.
+    this._throwIfDestroyed()
     this.currentChunkPath = currentChunkPath
 
-    const fileHandle = await fs.open(this.currentChunkPath, 'w')
-    await this.emitEvent('chunkStarted', this.currentChunkPath)
-    this.currentChunkSize = 0
+    const fileHandle = await fs.open(currentChunkPath, 'w')
+    // From here on `_handleError` closes the handle.
     this.fileHandle = fileHandle
+    this.currentChunkSize = 0
+
+    if (!this.destroyed) {
+      await this.emitEvent('chunkStarted', currentChunkPath)
+    }
+
+    // Destroyed while the file was opening or while a listener ran. `_handleError` may
+    // have run before the handle existed, so the chunk is closed and removed here.
+    if (this.destroyed) {
+      if (this.fileHandle === fileHandle) {
+        this.fileHandle = null
+      }
+      try {
+        await fileHandle.close()
+      } finally {
+        await fs.rm(currentChunkPath, {force: true})
+      }
+    }
+    this._throwIfDestroyed()
+  }
+
+  _throwIfDestroyed(): void {
+    if (this.destroyed) {
+      throw new Error('StreamSplitter was destroyed')
+    }
   }
 }
