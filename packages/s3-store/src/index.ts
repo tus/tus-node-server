@@ -63,6 +63,12 @@ const S3_NOT_FOUND_ERROR_CODES = new Set(['NotFound', 'NoSuchKey', 'NoSuchUpload
 // Excludes `NotFound`, which the AWS SDK also assigns to any 404 without an S3 error code.
 const S3_MISSING_UPLOAD_ERROR_CODES = new Set(['NoSuchKey', 'NoSuchUpload'])
 
+function throwIfDestroyed(src: stream.Readable) {
+  if (src.destroyed) {
+    throw src.errored ?? ERRORS.ABORTED
+  }
+}
+
 function isS3NotFoundError(error: unknown, codes = S3_NOT_FOUND_ERROR_CODES): boolean {
   if (typeof error !== 'object' || error === null) {
     return false
@@ -635,9 +641,14 @@ export class S3Store extends DataStore {
     const requestedOffset = offset
 
     if (incompletePart) {
-      // once the file is on disk, we delete the incomplete part
       try {
+        // `src` can fail while we wait on S3. `MultiStream` misses errors emitted before it
+        // is constructed and would wait forever. Checking before the delete as well keeps
+        // the stored bytes, so the client can resume.
+        throwIfDestroyed(src)
+        // once the file is on disk, we delete the incomplete part
         await this.deleteIncompletePart(id)
+        throwIfDestroyed(src)
       } catch (error) {
         fsProm.rm(incompletePart.path).catch(() => {
           /* ignore */
