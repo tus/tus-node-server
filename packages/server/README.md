@@ -192,8 +192,11 @@ This can be used to implement post-processing validation.
 
 #### `options.onIncomingRequest`
 
-`onIncomingRequest` is a middleware function invoked before all handlers
+`onIncomingRequest` is a middleware function invoked before the built-in handlers
 (`(req: Request, uploadId: string) => Promise<void>`)
+
+It's not invoked for routes you add with [`server.get()`](#servergetpath-handler), as those
+have no upload ID. Do access control for those in the route handler itself.
 
 This can be used for things like access control. You can `throw` an Object and the HTTP
 request will be aborted with the provided `body` and `status_code` (or their fallbacks).
@@ -223,6 +226,9 @@ or a Node.js compatible runtime based on the web `Request` and `Response` API.
 
 You can implement your own `GET` handlers. For instance, to return all files.
 
+[`onIncomingRequest`](#optionsonincomingrequest) is not invoked for these routes. If a route
+should not be public, check access inside the handler.
+
 ```js
 import fs from "node:fs/promises";
 import { Server } from "@tus/server";
@@ -234,6 +240,9 @@ const server = new Server({
 });
 
 server.get("/uploads", async (req) => {
+  if (!(await isAllowed(req))) { // your custom logic
+    return new Response("Unauthorized", { status: 401 });
+  }
   const files = await fs.readdir(server.datastore.directory);
   // Format and return
 });
