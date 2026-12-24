@@ -1,5 +1,13 @@
 # @tus/file-store
 
+## 2.1.3
+
+### Patch Changes
+
+- 72fa73e: Return 404 when removing an ID that refers to the metadata file of an upload instead of an upload. Uploads with a custom ID ending in `.json` can still be removed.
+- Updated dependencies [7f95d32]
+  - @tus/utils@0.7.4
+
 ## 2.1.2
 
 ### Patch Changes
