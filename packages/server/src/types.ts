@@ -131,6 +131,7 @@ export type ServerOptions = {
 
   /**
    * `onIncomingRequest` will be invoked when an incoming request is received.
+   * It is not invoked for custom routes added with `server.get()`.
    * @param req - The incoming HTTP request.
    * @param res - The HTTP response.
    * @param uploadId - The ID of the upload.
