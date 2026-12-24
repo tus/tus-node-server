@@ -128,6 +128,22 @@ describe('FileStore', function () {
         await fsProm.rm(outsidePath, {force: true})
       }
     })
+
+    it('should not remove the metadata file of an upload', async function () {
+      const file = new Upload({id: 'metadata-owner', size: 1, offset: 0})
+      await this.datastore.create(file)
+
+      await assert.rejects(this.datastore.remove(`${file.id}.json`), {status_code: 404})
+      assert.equal((await this.datastore.getUpload(file.id)).id, file.id)
+    })
+
+    it('should remove an upload with an id ending in .json', async function () {
+      const file = new Upload({id: 'data.json', size: 1, offset: 0})
+      await this.datastore.create(file)
+
+      await this.datastore.remove(file.id)
+      await assert.rejects(this.datastore.getUpload(file.id), {status_code: 404})
+    })
   })
 
   describe('deleteExpired', () => {

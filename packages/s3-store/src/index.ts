@@ -97,6 +97,12 @@ const S3_NOT_FOUND_ERROR_CODES = new Set(['NotFound', 'NoSuchKey', 'NoSuchUpload
 const S3_MISSING_UPLOAD_ERROR_CODES = new Set(['NoSuchKey', 'NoSuchUpload'])
 const S3_INVALID_PART_ERROR_CODES = new Set(['InvalidPart'])
 
+function throwIfDestroyed(src: stream.Readable) {
+  if (src.destroyed) {
+    throw src.errored ?? ERRORS.ABORTED
+  }
+}
+
 function isS3Error(error: unknown, codes: Set<string>): boolean {
   if (typeof error !== 'object' || error === null) {
     return false
@@ -802,6 +808,10 @@ export class S3Store extends DataStore {
       await this.emptyPartsOutOfOrder(metadata, listed.slice(parts.length))
 
       if (incompletePart) {
+        // `src` can fail while we wait on S3. `MultiStream` misses errors emitted before it
+        // is constructed and would wait forever. Checking before the delete as well keeps
+        // the stored bytes, so the client can resume.
+        throwIfDestroyed(src)
         // A stamped incomplete part stays in S3 while its bytes are sent again. Until they
         // are stored it is the only copy of bytes the client was told are safe, so a write
         // that fails must leave it there. It cannot be counted twice: once a part holds
@@ -811,6 +821,7 @@ export class S3Store extends DataStore {
         // the file is on disk.
         if (!incompletePart.stamped) {
           await this.deleteIncompletePart(id)
+          throwIfDestroyed(src)
         }
       } else if (state.stale) {
         // This write may not store an incomplete part of its own to replace it.
