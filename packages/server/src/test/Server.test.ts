@@ -155,6 +155,30 @@ describe('Server', () => {
       request(listener).post('/').expect(412, 'Tus-Resumable Required\n', done)
     })
 
+    it('keeps response headers behind middleware that wraps writeHead', async () => {
+      server.get('/cookies', () => {
+        const headers = new Headers({Location: '/somewhere'})
+        headers.append('Set-Cookie', 'a=1')
+        headers.append('Set-Cookie', 'b=2')
+        return new Response('ok', {headers})
+      })
+      const app = http.createServer((req, res) => {
+        // Same array handling as on-headers < 1.1.0, which Next.js bundles.
+        const writeHead = res.writeHead.bind(res)
+        res.writeHead = (status: number, _reason?: unknown, headers?: unknown) => {
+          for (const [name, value] of headers as [string, string][]) {
+            res.setHeader(name, value)
+          }
+          return writeHead(status)
+        }
+        server.handle(req, res).catch((error) => res.destroy(error))
+      })
+
+      const res = await request(app).get('/cookies').expect(200, 'ok')
+      assert.equal(res.headers.location, '/somewhere')
+      assert.deepEqual(res.headers['set-cookie'], ['a=1', 'b=2'])
+    })
+
     it('should include CORS headers on 412 and validation 400 responses', async () => {
       const origin = 'https://app.example.com'
       const corsServer = new Server({

@@ -130,7 +130,19 @@ export class Server extends EventEmitter {
   async handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const request = new NodeRequest({req, res})
     const response = await this.handler(request)
-    return sendNodeResponse(res, response)
+    if (!response || res.headersSent) {
+      return sendNodeResponse(res, response)
+    }
+
+    // srvx passes headers to `writeHead` as a flat array, which middleware using
+    // on-headers < 1.1.0 (such as the compression bundled in Next.js) corrupts.
+    // Setting them on `res` instead works with any middleware.
+    const {body, headers, status, statusText} = response
+    for (const name of headers.keys()) {
+      const value = name === 'set-cookie' ? headers.getSetCookie() : headers.get(name)
+      res.setHeader(name, value ?? '')
+    }
+    return sendNodeResponse(res, new Response(body, {status, statusText}))
   }
 
   async handleWeb(req: Request): Promise<Response> {
