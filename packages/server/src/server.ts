@@ -138,6 +138,7 @@ export class Server extends EventEmitter {
   }
 
   private async handler(req: Request | ServerRequest) {
+    this.applyMethodOverride(req)
     const context = this.createContext()
     const headers = new Headers()
 
@@ -249,6 +250,37 @@ export class Server extends EventEmitter {
     }
 
     return this.write(context, headers, 404, 'Not found\n')
+  }
+
+  /**
+   * Clients whose environment does not support PATCH or DELETE requests, such as Java's
+   * HttpURLConnection, send the method in the X-HTTP-Method-Override header instead. The
+   * protocol requires servers to use it. This happens before anything reads the method or
+   * the body, so that hooks also see the method that is executed.
+   */
+  private applyMethodOverride(req: Request | ServerRequest) {
+    const method = req.headers.get('x-http-method-override')?.toUpperCase()
+    if (!method || method === req.method) return
+
+    // The request itself is changed instead of replaced by a new one. This leaves the body
+    // untouched and keeps everything that platforms and subclasses add to the request.
+    const setMethod = <T extends Request>(request: T): T => {
+      // Taken from the prototype, because Next.js wraps requests in a proxy whose `clone`
+      // calls the one of this object, which is replaced here.
+      const {clone} = Object.getPrototypeOf(request) as Request
+      return Object.defineProperties(request, {
+        // `method` is a getter without a setter, so it has to be redefined.
+        method: {value: method, configurable: true},
+        // Clones would otherwise have the original method again.
+        clone: {
+          value(this: Request) {
+            return setMethod(clone.call(this))
+          },
+          configurable: true,
+        },
+      })
+    }
+    setMethod(req as Request)
   }
 
   private getCorsOrigin(origin?: string | null): string | null {
