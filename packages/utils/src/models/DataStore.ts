@@ -1,6 +1,7 @@
 import EventEmitter from 'node:events'
 import type stream from 'node:stream'
 
+import type {WithUploadLock} from './Locker.js'
 import {Upload} from './Upload.js'
 
 export class DataStore extends EventEmitter {
@@ -57,8 +58,12 @@ export class DataStore extends EventEmitter {
 
   /**
    * Returns number of expired uploads that were deleted.
+   *
+   * A request can still be writing to an expired upload. Use `withLock` around each
+   * deletion, and check inside its callback that the upload is still unfinished.
+   * It is not passed when the server has no lock to offer.
    */
-  async deleteExpired(): Promise<number> {
+  async deleteExpired(_withLock?: WithUploadLock): Promise<number> {
     return 0
   }
 

@@ -29,3 +29,9 @@ export interface Lock {
   lock(signal: AbortSignal, cancelReq: RequestRelease): Promise<void>
   unlock(): Promise<void>
 }
+
+/**
+ * Runs the callback while holding the lock of the upload. Resolves without running the
+ * callback if the lock can not be acquired in time.
+ */
+export type WithUploadLock = (id: string, callback: () => Promise<void>) => Promise<void>

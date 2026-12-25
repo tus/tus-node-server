@@ -258,6 +258,14 @@ Start the tus server. Supported arguments are the same as
 Clean up expired uploads. Your chosen datastore must support the [expiration][] extension
 for this to work.
 
+Every expired upload is locked with [`options.locker`](#optionslocker) before it is deleted.
+A request that is still writing to it gets `options.lockDrainTimeout` milliseconds (3000 by
+default) to finish. If it does, the upload is kept. An upload that can not be locked in time
+is skipped until the next cleanup.
+
+If `options.locker` is a function, uploads are deleted without a lock because there is no
+request to call it with. Only clean up while no uploads are running in that case.
+
 ### `EVENTS`
 
 Events to subscribe to (`Object<string>`).

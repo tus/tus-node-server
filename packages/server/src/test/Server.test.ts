@@ -6,8 +6,9 @@ import fs from 'node:fs/promises'
 import http from 'node:http'
 import type {AddressInfo} from 'node:net'
 import path from 'node:path'
+import {setTimeout as sleep} from 'node:timers/promises'
 import {FileStore} from '@tus/file-store'
-import {Server} from '@tus/server'
+import {MemoryLocker, Server, type ServerOptions} from '@tus/server'
 import {DataStore, ERRORS, EVENTS, Metadata, TUS_RESUMABLE, Upload} from '@tus/utils'
 import httpMocks from 'node-mocks-http'
 import sinon from 'sinon'
@@ -843,6 +844,118 @@ describe('Server', () => {
               done()
             })
         })
+    })
+  })
+
+  describe('cleanUpExpiredUploads', () => {
+    const expiration = 200
+
+    const startPatch = async (options: Partial<ServerOptions>) => {
+      const datastore = new FileStore({
+        // Other tests leave uploads behind that cleanup would count.
+        directory: await fs.mkdtemp(path.join(directory, 'expiration-')),
+        expirationPeriodInMilliseconds: expiration,
+      })
+      const onUploadFinish = sinon.stub().resolves({})
+      const server = new Server({
+        path: '/test/output',
+        datastore,
+        onUploadFinish,
+        ...options,
+      })
+      const upload = new Upload({id: 'expiring', size: 8, offset: 0})
+      await datastore.create(upload)
+
+      let body!: ReadableStreamDefaultController<Uint8Array>
+      const write = sinon.spy(datastore, 'write')
+      const patch = server.handleWeb(
+        new Request(`http://localhost/test/output/${upload.id}`, {
+          method: 'PATCH',
+          headers: {
+            'Tus-Resumable': TUS_RESUMABLE,
+            'Upload-Offset': '0',
+            'Content-Type': 'application/offset+octet-stream',
+          },
+          body: new ReadableStream({
+            start(controller) {
+              body = controller
+            },
+          }),
+          duplex: 'half',
+        } as RequestInit)
+      )
+      body.enqueue(Buffer.from('half'))
+      // The upload expires while the PATCH is writing.
+      await sleep(expiration + 50)
+      assert.equal(write.calledOnce, true)
+
+      return {server, datastore, upload, patch, body, onUploadFinish}
+    }
+
+    it('keeps an upload that a running PATCH finishes', async () => {
+      const {server, datastore, upload, patch, body, onUploadFinish} = await startPatch(
+        {}
+      )
+
+      const cleanup = server.cleanUpExpiredUploads()
+      await sleep(50)
+      body.enqueue(Buffer.from('half'))
+      body.close()
+
+      const response = await patch
+      assert.equal(response.status, 204)
+      assert.equal(response.headers.get('upload-offset'), '8')
+      assert.equal(await cleanup, 0)
+      assert.equal(onUploadFinish.calledOnce, true)
+      assert.equal((await datastore.getUpload(upload.id)).offset, 8)
+      await datastore.remove(upload.id)
+    })
+
+    it('stops a PATCH that does not finish in time before deleting its upload', async () => {
+      const {server, datastore, upload, patch, onUploadFinish} = await startPatch({
+        lockDrainTimeout: 50,
+      })
+
+      assert.equal(await server.cleanUpExpiredUploads(), 1)
+
+      const response = await patch
+      assert.equal(response.headers.get('upload-offset'), '4')
+      assert.equal(onUploadFinish.called, false)
+      await assert.rejects(datastore.getUpload(upload.id), {status_code: 404})
+    })
+
+    it('skips an upload that stays locked and deletes the others', async () => {
+      const {server, datastore, upload, patch, body} = await startPatch({
+        locker: Promise.resolve(new MemoryLocker({acquireLockTimeout: 50})),
+      })
+      const other = new Upload({
+        id: `${upload.id}-other`,
+        size: 8,
+        offset: 0,
+        creation_date: new Date(0).toISOString(),
+      })
+      await datastore.create(other)
+
+      assert.equal(await server.cleanUpExpiredUploads(), 1)
+      await assert.rejects(datastore.getUpload(other.id), {status_code: 404})
+
+      body.enqueue(Buffer.from('half'))
+      body.close()
+      assert.equal((await patch).headers.get('upload-offset'), '8')
+      assert.equal((await datastore.getUpload(upload.id)).offset, 8)
+      await datastore.remove(upload.id)
+    })
+
+    it('supports stores that ignore the lock', async () => {
+      class CustomStore extends DataStore {
+        extensions = ['expiration']
+        async deleteExpired() {
+          return 3
+        }
+      }
+      const server = new Server({path: '/test/output', datastore: new CustomStore()})
+
+      assert.equal(await server.cleanUpExpiredUploads(), 3)
     })
   })
 

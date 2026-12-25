@@ -15,6 +15,7 @@ import {
   TUS_RESUMABLE,
   type KvStore,
   MemoryKvStore,
+  type WithUploadLock,
 } from '@tus/utils'
 
 import {Semaphore, type Permit} from './semaphore.js'
@@ -984,7 +985,26 @@ export class S3Store extends DataStore {
     return this.expirationPeriodInMilliseconds
   }
 
-  async deleteExpired(): Promise<number> {
+  private async multipartUploadExists(id: string, uploadId: string): Promise<boolean> {
+    try {
+      await this.client.listParts({
+        Bucket: this.bucket,
+        Key: id,
+        UploadId: uploadId,
+        MaxParts: 1,
+      })
+      return true
+    } catch (error) {
+      if (isS3NotFoundError(error, S3_MISSING_UPLOAD_ERROR_CODES)) {
+        return false
+      }
+      throw error
+    }
+  }
+
+  async deleteExpired(
+    withLock: WithUploadLock = (_id, callback) => callback()
+  ): Promise<number> {
     if (this.getExpiration() === 0) {
       return 0
     }
@@ -1011,56 +1031,36 @@ export class S3Store extends DataStore {
           )
         }) || []
 
-      const objectsToDelete = expiredUploads.reduce(
-        (all, expiredUpload) => {
-          all.push(
-            {
-              key: this.infoKey(expiredUpload.Key as string),
-            },
-            {
-              key: this.partKey(expiredUpload.Key as string, true),
-            }
-          )
-          return all
-        },
-        [] as {key: string}[]
-      )
-
-      const deletions: Promise<AWS.DeleteObjectsCommandOutput>[] = []
-
-      // Batch delete 1000 items at a time
-      while (objectsToDelete.length > 0) {
-        const objects = objectsToDelete.splice(0, 1000)
-        deletions.push(
-          this.client.deleteObjects({
-            Bucket: this.bucket,
-            Delete: {
-              Objects: objects.map((object) => ({
-                Key: object.key,
-              })),
-            },
-          })
-        )
-      }
-
-      const [objectsDeleted] = await Promise.all([
-        Promise.all(deletions),
-        ...expiredUploads.map((expiredUpload) => {
-          return this.client.abortMultipartUpload({
-            Bucket: this.bucket,
-            Key: expiredUpload.Key,
-            UploadId: expiredUpload.UploadId,
-          })
-        }),
-      ])
-
       await Promise.all(
-        expiredUploads.map((expiredUpload) =>
-          this.clearCache(expiredUpload.Key as string)
-        )
-      )
+        expiredUploads.map(({Key, UploadId}) => {
+          const id = Key as string
+          return withLock(id, async () => {
+            // A request may have finished or removed the upload before we got the lock.
+            if (!(await this.multipartUploadExists(id, UploadId as string))) return
 
-      deleted += objectsDeleted.reduce((all, acc) => all + (acc.Deleted?.length ?? 0), 0)
+            // Abort last, so that the next cleanup finds the upload again if this fails.
+            const {Deleted, Errors} = await this.client.deleteObjects({
+              Bucket: this.bucket,
+              Delete: {
+                Objects: [{Key: this.infoKey(id)}, {Key: this.partKey(id, true)}],
+              },
+            })
+            // If `.info` remained without its multipart upload, the upload would look finished.
+            if (Errors?.length) {
+              throw new Error(
+                `Failed to delete ${Errors.map((error) => `${error.Key} (${error.Code})`).join(', ')}`
+              )
+            }
+            await this.client.abortMultipartUpload({
+              Bucket: this.bucket,
+              Key: id,
+              UploadId,
+            })
+            await this.clearCache(id)
+            deleted += Deleted?.length ?? 0
+          })
+        })
+      )
 
       isTruncated = Boolean(listResponse.IsTruncated)
 
