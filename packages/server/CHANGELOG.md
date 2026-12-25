@@ -1,5 +1,36 @@
 # @tus/server
 
+## 2.4.9
+
+### Patch Changes
+
+- be24062: Accept `onUploadCreate` and `onUploadFinish` hooks that return nothing in `POST` requests,
+  like `PATCH` already does. They used to cause a 500 response after the hook had run.
+- ad4477e: Do not delete an upload that a request is still writing to in
+  `server.cleanUpExpiredUploads()`. The `PATCH` used to succeed and call `onUploadFinish`
+  although the upload was gone.
+  
+  - The server passes a function to `DataStore#deleteExpired` that runs a callback while
+    holding the lock of an upload. `@tus/file-store` and `@tus/s3-store` use it and check that
+    the upload is still unfinished before they delete it. Update the store and the server
+    together to get the fix. Other stores keep working and can ignore the argument.
+  - A request that is writing to an expired upload is asked to stop, like when another request
+    needs the lock. The upload is kept if it finishes within `lockDrainTimeout`.
+  - An upload that can not be locked in time is skipped until the next cleanup.
+  - `@tus/s3-store` no longer aborts an expired multipart upload if S3 could not delete its
+    `.info` or `.part` object. The upload could look finished after that.
+  - Cleaning up with `@tus/s3-store` now also needs the `s3:ListMultipartUploadParts`
+    permission, which uploading already needs.
+  - Uploads are still deleted without a lock if `options.locker` is a function.
+- fe104b6: `MemoryLocker` waits for the lock to be released instead of checking for it on every turn
+  of the event loop, which kept a CPU core busy. A waiting request now calls the
+  `requestRelease` callback of the lock holder once instead of repeatedly.
+- a840c2b: Respect the `X-HTTP-Method-Override` header again. Since 2.0.0 the server ignored it, so
+  clients that cannot send `PATCH` requests, such as tus-java-client outside Android, could not
+  upload.
+- Updated dependencies [ad4477e]
+  - @tus/utils@0.7.5
+
 ## 2.4.8
 
 ### Patch Changes
