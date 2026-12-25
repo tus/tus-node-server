@@ -12,6 +12,7 @@ import {ERRORS, type Lock, type Locker, type RequestRelease} from '@tus/utils'
  * Locking Behavior:
  * - When the `lock` method is invoked for an already locked resource, the `cancelReq` callback is called.
  *   This signals to the current lock holder that another process is requesting the lock, encouraging them to release it as soon as possible.
+ *   Every waiting `lock` call invokes the callback once per lock holder.
  * - The lock attempt continues until the specified timeout is reached. If the timeout expires and the lock is still not
  *   available, an error is thrown to indicate lock acquisition failure.
  *
@@ -27,6 +28,8 @@ export interface MemoryLockerOptions {
 
 interface LockEntry {
   requestRelease: RequestRelease
+  /** Called when this holder releases the lock. */
+  waiters: Set<() => void>
 }
 
 export class MemoryLocker implements Locker {
@@ -76,30 +79,39 @@ class MemoryLock implements Lock {
     requestRelease: RequestRelease,
     signal: AbortSignal
   ): Promise<boolean> {
-    const lock = this.locker.locks.get(id)
+    while (!signal.aborted) {
+      const lock = this.locker.locks.get(id)
 
-    if (signal.aborted) {
-      return typeof lock !== 'undefined'
-    }
-
-    if (!lock) {
-      const lock = {
-        requestRelease,
+      if (!lock) {
+        this.locker.locks.set(id, {requestRelease, waiters: new Set()})
+        return true
       }
-      this.locker.locks.set(id, lock)
-      return true
+
+      await lock.requestRelease?.()
+      // Several waiters can wake up, only the first one finds the lock available.
+      await this.waitForRelease(lock, signal)
     }
 
-    await lock.requestRelease?.()
+    return false
+  }
 
-    return await new Promise((resolve, reject) => {
-      // Using setImmediate to:
-      // 1. Prevent stack overflow by deferring recursive calls to the next event loop iteration.
-      // 2. Allow event loop to process other pending events, maintaining server responsiveness.
-      // 3. Ensure fairness in lock acquisition by giving other requests a chance to acquire the lock.
-      setImmediate(() => {
-        this.acquireLock(id, requestRelease, signal).then(resolve).catch(reject)
-      })
+  /** Resolves when the holder releases the lock or the signal is aborted. */
+  private waitForRelease(lock: LockEntry, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      // The lock may have been released, or the wait aborted, during `requestRelease`.
+      if (signal.aborted || this.locker.locks.get(this.id) !== lock) {
+        resolve()
+        return
+      }
+
+      // Waiters that give up are removed, so they don't add up if the holder is stuck.
+      const done = () => {
+        lock.waiters.delete(done)
+        signal.removeEventListener('abort', done)
+        resolve()
+      }
+      lock.waiters.add(done)
+      signal.addEventListener('abort', done)
     })
   }
 
@@ -110,6 +122,7 @@ class MemoryLock implements Lock {
     }
 
     this.locker.locks.delete(this.id)
+    for (const wake of lock.waiters) wake()
   }
 
   protected waitTimeout(signal: AbortSignal) {
