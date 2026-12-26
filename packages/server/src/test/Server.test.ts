@@ -244,6 +244,58 @@ describe('Server', () => {
       assert.equal(await res.text(), ERRORS.ABORTED.body)
     })
 
+    it('should stop and release the lock when the signal of a handleWeb request aborts', async () => {
+      const datastore = new DataStore()
+      sinon
+        .stub(datastore, 'getUpload')
+        .resolves(new Upload({id: 'web-abort', offset: 0, size: 10}))
+      const {started} = stubWriteUntilEnd(datastore)
+      const locker = new MemoryLocker()
+      const client = new AbortController()
+
+      const response = new Server({path: '/files', datastore, locker}).handleWeb(
+        new Request('http://localhost/files/web-abort', {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/offset+octet-stream',
+            'Tus-Resumable': TUS_RESUMABLE,
+            'Upload-Offset': '0',
+          },
+          duplex: 'half',
+          // The body never ends, like the one of a client that is gone.
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(Buffer.from('chunk'))
+            },
+          }),
+          signal: client.signal,
+        })
+      )
+      await started
+      assert.equal(locker.locks.size, 1)
+      client.abort()
+
+      const res = await Promise.race([response, sleep(1000)])
+      assert.ok(res, 'the request should not wait for the rest of the body')
+      assert.equal(res.headers.get('Upload-Offset'), '5')
+      assert.equal(locker.locks.size, 0)
+    })
+
+    it('should not take a lock for a handleWeb request that was aborted before', async () => {
+      const datastore = new DataStore()
+      const remove = sinon.spy(datastore, 'remove')
+      const response = await new Server({path: '/files', datastore}).handleWeb(
+        new Request('http://localhost/files/web-aborted', {
+          method: 'DELETE',
+          headers: {'Tus-Resumable': TUS_RESUMABLE},
+          signal: AbortSignal.abort(),
+        })
+      )
+
+      assert.equal(response.status, ERRORS.ERR_LOCK_TIMEOUT.status_code)
+      assert.equal(remove.called, false)
+    })
+
     it('should gracefully finish a partial write when a Node client disconnects', async () => {
       const datastore = new DataStore()
       sinon
