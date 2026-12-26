@@ -884,7 +884,7 @@ export class S3Store extends DataStore {
         if (isS3Error(error, S3_INVALID_PART_ERROR_CODES)) {
           // The parts no longer are the ones this upload wrote, so no later request can
           // complete it with the right content. Removing it makes the client start again.
-          await this.remove(id).catch((removeError) => {
+          await this.remove(id, {keepFinished: true}).catch((removeError) => {
             log(`[${id}] failed to remove an upload with a changed part`, removeError)
           })
         }
@@ -958,32 +958,80 @@ export class S3Store extends DataStore {
     await this.cache.set(file_id, {...metadata, file})
   }
 
-  public async remove(id: string): Promise<void> {
+  public async remove(id: string, {keepFinished = false} = {}): Promise<void> {
     try {
       const {'upload-id': uploadId} = await this.getMetadata(id)
+
+      if (keepFinished) await this.throwIfFinished(id)
+
+      // From the abort until `.info` is deleted, the upload looks finished. So the incomplete
+      // part goes first: if a later step fails, its bytes have to be sent again at worst.
+      // IDs must be unique and not end in `.info` or `.part`, so all these keys are ours.
+      await this.removeIncompletePart(id)
       if (uploadId) {
-        await this.client.abortMultipartUpload({
-          Bucket: this.bucket,
-          Key: id,
-          UploadId: uploadId,
-        })
+        await this.abortMultipartUpload(id, uploadId)
       }
+
+      // Another request could finish the upload until it was aborted.
+      if (keepFinished) await this.throwIfFinished(id)
+      // S3 accepts this if the object is missing.
+      else await this.client.deleteObject({Bucket: this.bucket, Key: id})
+
+      // This goes last, because without it a repeated call can not find the rest.
+      await this.client.deleteObject({Bucket: this.bucket, Key: this.infoKey(id)})
     } catch (error) {
-      if (isS3NotFoundError(error)) {
-        log('remove: No file found.', error)
-        throw ERRORS.FILE_NOT_FOUND
-      }
-      throw error
+      if (error === ERRORS.INVALID_TERMINATION) throw error
+      log(`[${id}] failed to remove the upload`, error)
+      if (isS3NotFoundError(error)) throw ERRORS.FILE_NOT_FOUND
+      // The error can contain details about the AWS account, so do not send it to clients.
+      throw Object.assign(
+        new Error('Failed to remove the upload', {cause: error}),
+        ERRORS.UNKNOWN_ERROR
+      )
     }
 
-    await this.client.deleteObjects({
-      Bucket: this.bucket,
-      Delete: {
-        Objects: [{Key: id}, {Key: this.infoKey(id)}, {Key: this.partKey(id, true)}],
-      },
-    })
-
     await this.clearCache(id)
+  }
+
+  private async abortMultipartUpload(id: string, uploadId: string): Promise<void> {
+    try {
+      await this.client.abortMultipartUpload({
+        Bucket: this.bucket,
+        Key: id,
+        UploadId: uploadId,
+      })
+    } catch (error) {
+      // It is gone if the upload is finished, or if an earlier call aborted it.
+      if (!isS3NotFoundError(error, S3_MISSING_UPLOAD_ERROR_CODES)) throw error
+    }
+  }
+
+  private async throwIfFinished(id: string): Promise<void> {
+    // Only the object itself tells whether the upload is finished: a missing multipart upload
+    // can also be aborted already, and some servers, such as MinIO, accept aborting a finished
+    // one.
+    if (await this.headObject(id)) throw ERRORS.INVALID_TERMINATION
+  }
+
+  private async removeIncompletePart(id: string) {
+    // Do not delete a finished upload that has this name nevertheless.
+    const part = await this.headObject(this.partKey(id, true))
+    if (part && !part.Metadata?.['tus-version']) {
+      await this.deleteIncompletePart(id)
+    }
+  }
+
+  /** Returns nothing if the object is missing. */
+  private async headObject(key: string) {
+    try {
+      return await this.client.headObject({Bucket: this.bucket, Key: key})
+    } catch (error) {
+      // Without the `s3:ListBucket` permission, S3 answers 403 for a missing object. Reading
+      // an existing one is always allowed, because the store can not work without that.
+      const {$metadata} = error as {$metadata?: {httpStatusCode?: number}}
+      if (isS3NotFoundError(error) || $metadata?.httpStatusCode === 403) return undefined
+      throw error
+    }
   }
 
   protected getExpirationDate(created_at: string) {
