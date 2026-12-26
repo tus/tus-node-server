@@ -164,4 +164,21 @@ describe('MemoryLocker', () => {
 
     assert.equal(locker.locks.size, 0)
   })
+
+  it('does not take or wait for a lock if the request is already aborted', async () => {
+    const locker = new MemoryLocker()
+    const lockId = 'upload-id-1'
+    const requestRelease = sinon.spy()
+    const lock = () => locker.newLock(lockId).lock(AbortSignal.abort(), () => {})
+
+    await assert.rejects(lock(), (error) => error === ERRORS.ERR_LOCK_TIMEOUT)
+    assert.equal(locker.locks.size, 0)
+
+    // The holder must not be interrupted for it either.
+    const holder = locker.newLock(lockId)
+    await holder.lock(new AbortController().signal, requestRelease)
+    await assert.rejects(lock(), (error) => error === ERRORS.ERR_LOCK_TIMEOUT)
+    assert.equal(requestRelease.called, false)
+    await holder.unlock()
+  })
 })

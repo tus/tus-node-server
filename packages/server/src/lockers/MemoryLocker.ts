@@ -53,6 +53,11 @@ class MemoryLock implements Lock {
   ) {}
 
   async lock(stopSignal: AbortSignal, requestRelease: RequestRelease): Promise<void> {
+    // The abort event does not fire anymore if the request was aborted before.
+    if (stopSignal.aborted) {
+      throw ERRORS.ERR_LOCK_TIMEOUT
+    }
+
     const abortController = new AbortController()
     const onAbort = () => {
       abortController.abort()
