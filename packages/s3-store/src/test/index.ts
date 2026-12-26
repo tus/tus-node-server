@@ -12,7 +12,13 @@ import stream from 'node:stream/promises'
 import {setTimeout as sleep} from 'node:timers/promises'
 import {gzipSync} from 'node:zlib'
 
-import {NoSuchKey, NoSuchUpload, NotFound, type S3} from '@aws-sdk/client-s3'
+import {
+  type AbortMultipartUploadCommandInput,
+  NoSuchKey,
+  NoSuchUpload,
+  NotFound,
+  type S3,
+} from '@aws-sdk/client-s3'
 import sinon from 'sinon'
 
 import {S3Store, type MetadataValue} from '@tus/s3-store'
@@ -660,6 +666,58 @@ describe('S3DataStore', () => {
     sinon.stub(cache, 'delete').rejects(error)
 
     await assert.rejects(store.deleteExpired(), (thrown) => thrown === error)
+  })
+
+  it('should not report an expired upload as complete when cache eviction fails', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 1})
+    const id = shared.testId('expired-cache-failure')
+    await store.create(new Upload({id, size: 10, offset: 0}))
+    // @ts-expect-error protected method
+    const {'upload-id': UploadId} = await store.getMetadata(id) // caches the metadata
+    // @ts-expect-error protected property
+    sinon.stub(store.client, 'listMultipartUploads').resolves({
+      Uploads: [{Key: id, UploadId, Initiated: new Date(0)}],
+    })
+    // @ts-expect-error protected property
+    const cache = store.cache
+    const evict = sinon.stub(cache, 'delete').rejects(new Error('cache unavailable'))
+
+    await assert.rejects(store.deleteExpired(), /cache unavailable/)
+    assert.equal((await store.getUpload(id)).offset, 0)
+
+    // The next cleanup finds the upload again.
+    evict.restore()
+    await store.deleteExpired()
+    await assert.rejects(store.getUpload(id), ERRORS.FILE_NOT_FOUND)
+    await assert.rejects(
+      // @ts-expect-error protected property
+      store.client.listParts({Bucket: s3ClientConfig.bucket, Key: id, UploadId}),
+      {name: 'NoSuchUpload'}
+    )
+  })
+
+  it('should not keep metadata that is cached while an expired upload is aborted', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 1})
+    const id = shared.testId('expired-cached-again')
+    await store.create(new Upload({id, size: 10, offset: 0}))
+    // @ts-expect-error protected method
+    const metadata = await store.getMetadata(id)
+    // @ts-expect-error protected property
+    const {client, cache} = store
+    sinon.stub(client, 'listMultipartUploads').resolves({
+      Uploads: [{Key: id, UploadId: metadata['upload-id'], Initiated: new Date(0)}],
+    })
+    const abort = client.abortMultipartUpload.bind(client)
+    // A request that read `.info` before the cleanup deleted it caches the metadata now.
+    sinon
+      .stub(client, 'abortMultipartUpload')
+      .callsFake(async (input: AbortMultipartUploadCommandInput) => {
+        await cache.set(id, metadata)
+        return abort(input)
+      })
+
+    await store.deleteExpired()
+    await assert.rejects(store.getUpload(id), ERRORS.FILE_NOT_FOUND)
   })
 
   it('should use default maxMultipartParts when not specified', () => {
