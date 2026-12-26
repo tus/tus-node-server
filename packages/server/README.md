@@ -598,7 +598,7 @@ import { Server } from "@tus/server";
 const server = new Server({
   // ..
   async onIncomingRequest(req) {
-    const token = req.headers.get("authorization")?.replace(/^Bearer /i, "");
+    const token = req.headers.get("authorization")?.replace(/^Bearer +/i, "");
 
     if (!token) {
       throw { status_code: 401, body: "Unauthorized" };
