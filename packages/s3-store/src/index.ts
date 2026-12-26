@@ -1051,11 +1051,14 @@ export class S3Store extends DataStore {
                 `Failed to delete ${Errors.map((error) => `${error.Key} (${error.Code})`).join(', ')}`
               )
             }
+            // The same goes for cached metadata.
+            await this.clearCache(id)
             await this.client.abortMultipartUpload({
               Bucket: this.bucket,
               Key: id,
               UploadId,
             })
+            // A request without the lock, such as `GET`, may have cached the metadata again.
             await this.clearCache(id)
             deleted += Deleted?.length ?? 0
           })
