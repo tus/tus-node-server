@@ -504,7 +504,23 @@ describe('S3DataStore', () => {
     // @ts-expect-error protected property
     const getObject = sinon.stub(store.client, 'getObject').rejects(error)
 
-    await assert.rejects(store.getUpload(id), (thrown) => thrown === error)
+    await assert.rejects(store.getUpload(id), {status_code: 500, cause: error})
+
+    // The client must not see the message from S3.
+    const server = new TusServer({path: '/', datastore: store})
+    const response = await server.handleWeb(
+      new Request(`http://localhost/${id}`, {
+        method: 'PATCH',
+        headers: {
+          'Tus-Resumable': '1.0.0',
+          'Upload-Offset': '0',
+          'Content-Type': 'application/offset+octet-stream',
+        },
+        body: 'data',
+      })
+    )
+    assert.equal(response.status, 500)
+    assert.equal(await response.text(), ERRORS.UNKNOWN_ERROR.body)
 
     getObject.restore()
     assert.equal((await store.getUpload(id)).offset, 0)

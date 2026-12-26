@@ -906,7 +906,11 @@ export class S3Store extends DataStore {
       }
       // The upload may still exist. After a 404, clients give up on it and forget its URL.
       log(`[${id}] failed to read the metadata`, error)
-      throw error
+      // The error can contain details about the AWS account, so do not send it to clients.
+      throw Object.assign(
+        new Error('Failed to read the metadata of the upload', {cause: error}),
+        ERRORS.UNKNOWN_ERROR
+      )
     }
 
     let offset = 0
