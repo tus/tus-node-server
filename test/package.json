@@ -13,7 +13,7 @@
   "dependencies": {
     "@tus/file-store": "^2.1.4",
     "@tus/gcs-store": "^2.0.2",
-    "@tus/s3-store": "^2.1.2",
+    "@tus/s3-store": "^2.1.3",
     "@tus/server": "^2.4.9"
   },
   "devDependencies": {

@@ -1,5 +1,23 @@
 # @tus/s3-store
 
+## 2.1.3
+
+### Patch Changes
+
+- f00a5c7: Do not cache a declared upload length before it is saved to `.info`. If saving failed, the
+  upload could be finished without a length in `.info`, and every `HEAD` request after that
+  got a 500 response.
+- bf440fa: Fix an expired upload being reported as complete if `server.cleanUpExpiredUploads()` deleted it but could not remove it
+  from the cache. The cache is now also cleared before the multipart upload is aborted, so the next cleanup tries again.
+- 3095992: Do not report an upload as missing when S3 fails to return its `.info` object. A temporary
+  error, such as `SlowDown`, got a 404 response, after which clients give up on the upload and
+  forget its URL. Only a missing object gets a 404 response now, other errors get a 500
+  response.
+  
+  S3 answers `AccessDenied` instead of `NoSuchKey` for a missing object if the credentials do
+  not have the `s3:ListBucket` permission. Add it if requests for unknown uploads now get a
+  500 response.
+
 ## 2.1.2
 
 ### Patch Changes
