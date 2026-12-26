@@ -429,8 +429,8 @@ const tusServer = new Server({
 const server = http.createServer((req, res) => {
   const urlPath = url.parse(req.url).pathname;
 
-  // handle any requests with the `/files/*` pattern
-  if (/^\/files\/.+/.test(urlPath.toLowerCase())) {
+  // handle requests to `/files` (creates an upload) and `/files/*`
+  if (/^\/files(\/|$)/.test(urlPath)) {
     return tusServer.handle(req, res);
   }
 
@@ -534,12 +534,14 @@ const server = new Server({
   datastore: new FileStore({ directory: "./files" }),
 });
 
-export const GET = server.handleWeb;
-export const POST = server.handleWeb;
-export const PATCH = server.handleWeb;
-export const DELETE = server.handleWeb;
-export const OPTIONS = server.handleWeb;
-export const HEAD = server.handleWeb;
+const handler = server.handleWeb.bind(server);
+
+export const GET = handler;
+export const POST = handler;
+export const PATCH = handler;
+export const DELETE = handler;
+export const OPTIONS = handler;
+export const HEAD = handler;
 ```
 
 ### Example: integrate tus into Elysia
@@ -596,7 +598,7 @@ import { Server } from "@tus/server";
 const server = new Server({
   // ..
   async onIncomingRequest(req) {
-    const token = req.headers.authorization;
+    const token = req.headers.get("authorization")?.replace(/^Bearer /i, "");
 
     if (!token) {
       throw { status_code: 401, body: "Unauthorized" };
