@@ -1202,6 +1202,38 @@ describe('Server', () => {
         .expect(500, 'no', done)
     })
 
+    for (const body of ['', 'data']) {
+      it(`should allow onUploadFinish to move the file of a POST with ${body.length} bytes`, async () => {
+        const datastore = new FileStore({
+          directory,
+          expirationPeriodInMilliseconds: 60_000,
+        })
+        const server = new Server({
+          path: '/test/output',
+          datastore,
+          async onUploadFinish(_, upload) {
+            await datastore.remove(upload.id)
+            return {}
+          },
+        })
+
+        const response = await server.handleWeb(
+          new Request('http://localhost/test/output', {
+            method: 'POST',
+            headers: {
+              'Tus-Resumable': TUS_RESUMABLE,
+              'Upload-Length': String(body.length),
+              'Content-Type': 'application/offset+octet-stream',
+            },
+            body,
+          })
+        )
+
+        assert.equal(response.status, 201)
+        assert.equal(response.headers.has('upload-expires'), false)
+      })
+    }
+
     it('should allow response to be changed in onUploadFinish', (done) => {
       const server = new Server({
         path: '/test/output',

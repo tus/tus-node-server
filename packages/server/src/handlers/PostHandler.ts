@@ -159,7 +159,9 @@ export class PostHandler extends BaseHandler {
 
     // The Upload-Expires response header indicates the time after which the unfinished upload expires.
     // If expiration is known at creation time, Upload-Expires header MUST be included in the response
+    // A finished upload does not expire, and `onUploadFinish` may have moved its file away.
     if (
+      !isFinal &&
       this.store.hasExtension('expiration') &&
       this.store.getExpiration() > 0 &&
       upload.creation_date
