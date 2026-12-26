@@ -153,6 +153,11 @@ export class Server extends EventEmitter {
       node.req.once('error', () => {
         context.abort()
       })
+    } else if (req.signal?.aborted) {
+      context.abort()
+    } else {
+      // Other runtimes and web frameworks report a disconnect with the signal of the request.
+      req.signal?.addEventListener('abort', () => context.abort(), {once: true})
     }
 
     const onError = async (error: {
