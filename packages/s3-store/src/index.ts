@@ -941,10 +941,12 @@ export class S3Store extends DataStore {
       throw ERRORS.FILE_NOT_FOUND
     }
 
-    metadata.file.size = upload_length
+    // The cache can return the object it holds, so that one must not change before `.info`
+    // is saved: a failure would leave the length in the cache only.
+    const file = new Upload({...metadata.file, size: upload_length})
 
-    await this.saveMetadata(metadata.file, metadata['upload-id'])
-    await this.cache.set(file_id, metadata)
+    await this.saveMetadata(file, metadata['upload-id'])
+    await this.cache.set(file_id, {...metadata, file})
   }
 
   public async remove(id: string): Promise<void> {
