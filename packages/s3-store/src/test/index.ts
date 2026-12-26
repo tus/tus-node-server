@@ -321,6 +321,30 @@ describe('S3DataStore', () => {
     })
   }
 
+  it('should keep the length deferred when declaring it could not be saved', async function () {
+    const store = this.datastore as S3Store
+    const id = shared.testId('declare-length-failure')
+    const data = randomBytes(10)
+    const error = new Error('SlowDown')
+    await store.create(new Upload({id, offset: 0}))
+    assert.equal((await store.getUpload(id)).size, undefined) // caches the metadata
+
+    // @ts-expect-error protected property
+    const putObject = sinon.stub(store.client, 'putObject').rejects(error)
+    await assert.rejects(store.declareUploadLength(id, 10), (thrown) => thrown === error)
+    putObject.restore()
+
+    // The server only declares the length again if the upload has none.
+    assert.equal((await store.getUpload(id)).size, undefined)
+    await store.declareUploadLength(id, 10)
+    assert.equal(await store.write(Readable.from([data]), id, 0), 10)
+
+    const upload = await store.getUpload(id)
+    assert.equal(upload.size, 10)
+    assert.equal(upload.offset, 10)
+    assert.deepEqual(await buffer(await store.read(id)), data)
+  })
+
   for (const creationWithUpload of [false, true]) {
     const scenario = creationWithUpload ? 'creation-with-upload' : 'ordinary POST'
 
