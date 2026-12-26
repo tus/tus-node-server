@@ -161,7 +161,17 @@ export class Server extends EventEmitter {
       message: string
     }) => {
       let status_code = error.status_code || ERRORS.UNKNOWN_ERROR.status_code
-      let body = error.body || `${ERRORS.UNKNOWN_ERROR.body}${error.message || ''}\n`
+      let body = error.body
+      if (!body) {
+        body = ERRORS.UNKNOWN_ERROR.body
+        if (error.status_code) {
+          body += `${error.message || ''}\n`
+        } else {
+          // Nobody chose this text for clients. It can contain paths or details about the
+          // storage account.
+          log('Unexpected error', error)
+        }
+      }
 
       if (this.options.onResponseError) {
         const errorMapping = await this.options.onResponseError(req, error as Error)

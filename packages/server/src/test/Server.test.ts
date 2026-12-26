@@ -1322,6 +1322,53 @@ describe('Server', () => {
       assert.equal(spy.calledOnce, true)
     })
 
+    describe('errors without a body', () => {
+      const secret = 'arn:aws:iam::123456789012:user/tus is not authorized'
+      const {body: fallback} = ERRORS.UNKNOWN_ERROR
+
+      const respond = async (error: unknown, options: Partial<ServerOptions> = {}) => {
+        const datastore = new DataStore()
+        sinon.stub(datastore, 'getUpload').rejects(error)
+        const server = new Server({path: '/files', datastore, ...options})
+        const response = await server.handleWeb(
+          new Request('http://localhost/files/id', {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/offset+octet-stream',
+              'Tus-Resumable': TUS_RESUMABLE,
+              'Upload-Offset': '0',
+            },
+          })
+        )
+        return {status: response.status, body: await response.text()}
+      }
+
+      it('should not send the message of an unexpected error to the client', async () => {
+        assert.deepEqual(await respond(new Error(secret)), {status: 500, body: fallback})
+      })
+
+      it('should send the message of an error with a status_code', async () => {
+        const error = Object.assign(new Error('Quota exceeded'), {status_code: 403})
+        assert.deepEqual(await respond(error), {
+          status: 403,
+          body: `${fallback}Quota exceeded\n`,
+        })
+      })
+
+      it('should pass the unexpected error to onResponseError', async () => {
+        const error = new Error(secret)
+        const onResponseError = sinon.spy((_req: Request, err: unknown) => ({
+          status_code: 503,
+          body: (err as Error).message,
+        }))
+        assert.deepEqual(await respond(error, {onResponseError}), {
+          status: 503,
+          body: secret,
+        })
+        assert.equal(onResponseError.firstCall.args[1], error)
+      })
+    })
+
     it('should omit the body when onResponseError returns a null-body status', async () => {
       for (const status_code of [204, 205, 304]) {
         const server = new Server({

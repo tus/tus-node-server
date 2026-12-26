@@ -208,6 +208,10 @@ server. you use this function to map custom errors to tus errors or for custom
 observability.
 (`(req: Request, err: Error) => Promise<{status_code: number; body: string} | void>`)
 
+The message of an error without `status_code` and `body` is not sent to the client, because it
+can contain internal details, such as paths or the name of a storage account. Use this function
+to log such errors, or run the server with `DEBUG=tus-node-server`.
+
 #### `server.handle(req: http.IncomingMessage, res: http.ServerResponse)`
 
 The main server request handler invoked on every request.
