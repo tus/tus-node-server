@@ -900,8 +900,13 @@ export class S3Store extends DataStore {
     try {
       metadata = await this.getMetadata(id)
     } catch (error) {
-      log('getUpload: No file found.', error)
-      throw ERRORS.FILE_NOT_FOUND
+      if (isS3NotFoundError(error)) {
+        log('getUpload: No file found.', error)
+        throw ERRORS.FILE_NOT_FOUND
+      }
+      // The upload may still exist. After a 404, clients give up on it and forget its URL.
+      log(`[${id}] failed to read the metadata`, error)
+      throw error
     }
 
     let offset = 0

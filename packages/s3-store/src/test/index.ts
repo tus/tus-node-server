@@ -493,6 +493,24 @@ describe('S3DataStore', () => {
     }
   }
 
+  it('should not report an upload as missing when its metadata can not be read', async function () {
+    const store = this.datastore as S3Store
+    const id = shared.testId('metadata-read-failure')
+    const error = Object.assign(new Error('Please reduce your request rate.'), {
+      name: 'SlowDown',
+      $metadata: {httpStatusCode: 503},
+    })
+    await store.create(new Upload({id, size: 10, offset: 0}))
+    // @ts-expect-error protected property
+    const getObject = sinon.stub(store.client, 'getObject').rejects(error)
+
+    await assert.rejects(store.getUpload(id), (thrown) => thrown === error)
+
+    getObject.restore()
+    assert.equal((await store.getUpload(id)).offset, 0)
+    await assert.rejects(store.getUpload(`${id}-missing`), ERRORS.FILE_NOT_FOUND)
+  })
+
   it('should report a cached upload missing after expiration cleanup', async () => {
     const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 1})
     const upload = new Upload({
