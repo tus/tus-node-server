@@ -783,7 +783,27 @@ export class S3Store extends DataStore {
   public async write(src: stream.Readable, id: string, offset: number): Promise<number> {
     // Metadata request needs to happen first
     const metadata = await this.getMetadata(id)
-    const listed = await this.retrieveParts(id)
+    let listed: Array<AWS.Part>
+    try {
+      listed = await this.retrieveParts(id)
+    } catch (error) {
+      if (
+        offset === metadata.file.size &&
+        isS3NotFoundError(error, S3_MISSING_UPLOAD_ERROR_CODES) &&
+        // The multipart upload is also missing if it was aborted.
+        (await this.headObject(id))?.ContentLength === offset
+      ) {
+        log(`[${id}] is already finished`)
+        for await (const chunk of src) {
+          if (chunk.length > 0) throw ERRORS.ERR_SIZE_EXCEEDED
+        }
+        // This could have failed after the upload was finished.
+        await this.completeMetadata(metadata.file)
+        await this.clearCache(id)
+        return offset
+      }
+      throw error
+    }
     const parts = partsInOrder(listed)
     const nextPartNumber = parts.length + 1
 

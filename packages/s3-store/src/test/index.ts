@@ -394,6 +394,81 @@ describe('S3DataStore', () => {
     })
   }
 
+  for (const size of [0, 10]) {
+    describe(`a PATCH without data after a finished upload of ${size} bytes`, () => {
+      async function finishUpload() {
+        const store = new S3Store({s3ClientConfig})
+        const id = shared.testId('empty-patch')
+        const data = Buffer.alloc(size, 'a')
+        await store.create(new Upload({id, size, offset: 0}))
+        await store.write(Readable.from([data]), id, 0)
+
+        const onUploadFinish = sinon.spy(async () => {})
+        const server = new TusServer({path: '/files', datastore: store, onUploadFinish})
+        const patch = () =>
+          server.handleWeb(
+            new Request(`http://localhost/files/${id}`, {
+              method: 'PATCH',
+              headers: {
+                'Tus-Resumable': '1.0.0',
+                'Upload-Offset': String(size),
+                'Content-Type': 'application/offset+octet-stream',
+              },
+            })
+          )
+        return {store, id, data, onUploadFinish, patch}
+      }
+
+      it('should succeed and keep the object', async () => {
+        const {store, id, data, patch} = await finishUpload()
+
+        const response = await patch()
+
+        assert.equal(response.status, 204, await response.text())
+        assert.equal(response.headers.get('Upload-Offset'), String(size))
+        assert.deepEqual(await buffer(await store.read(id)), data)
+      })
+
+      it('should not succeed if the object is missing', async () => {
+        const {store, id, onUploadFinish, patch} = await finishUpload()
+        // @ts-expect-error protected property
+        await store.client.deleteObject({Bucket: s3ClientConfig.bucket, Key: id})
+
+        assert.equal((await patch()).status, 500)
+        assert.equal(onUploadFinish.called, false)
+      })
+
+      it('should not accept more data', async () => {
+        const {store, id, data} = await finishUpload()
+
+        await assert.rejects(
+          store.write(Readable.from([Buffer.from('more')]), id, size),
+          ERRORS.ERR_SIZE_EXCEEDED
+        )
+        assert.deepEqual(await buffer(await store.read(id)), data)
+      })
+    })
+  }
+
+  it('should mark an upload as completed with an empty write if that failed before', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
+    const id = shared.testId('complete-later')
+    await store.create(new Upload({id, size: 1, offset: 0}))
+    // @ts-expect-error protected method
+    const complete = sinon.stub(store, 'completeMetadata').rejects(new Error('failed'))
+    await assert.rejects(store.write(Readable.from([Buffer.from('a')]), id, 0))
+    complete.restore()
+
+    await store.write(Readable.from([]), id, 1)
+
+    // @ts-expect-error protected property
+    const {TagSet} = await store.client.getObjectTagging({
+      Bucket: s3ClientConfig.bucket,
+      Key: `${id}.info`,
+    })
+    assert.deepEqual(TagSet, [{Key: 'Tus-Completed', Value: 'true'}])
+  })
+
   for (const abortsFinished of [false, true]) {
     describe(`removing an upload, S3 ${abortsFinished ? 'accepts' : 'refuses'} to abort a finished one`, () => {
       const {bucket: Bucket} = s3ClientConfig
