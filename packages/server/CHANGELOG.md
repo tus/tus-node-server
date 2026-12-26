@@ -1,5 +1,26 @@
 # @tus/server
 
+## 2.4.10
+
+### Patch Changes
+
+- c2e7bc9: Do not let a request take a lock of `MemoryLocker` if it was aborted before it asked for the
+  lock, for example while `onIncomingRequest` was running.
+- caf19af: Fix `POST` requests that finish an upload failing with 410 or 404 if `onUploadFinish` moves
+  or deletes the file and the store has an expiration period.
+- 7915377: Fix three examples in the README: Next.js App router (`server.handleWeb` was called without
+  its server), Koa (uploads could not be created) and access control (the token was never
+  found).
+- 9fbf6d3: Delete finished uploads from S3. `DELETE` answered 404 and left the object and its `.info`
+  behind, because S3 has no multipart upload to abort anymore. Set
+  `disableTerminationForFinishedUploads` if clients should not be able to delete finished
+  uploads. If S3 fails to delete something, another `DELETE` can now remove the rest.
+  
+  An upload that another request has finished is no longer deleted when a late request fails
+  to complete it on S3 servers such as MinIO.
+- Updated dependencies [9fbf6d3]
+  - @tus/utils@0.7.6
+
 ## 2.4.9
 
 ### Patch Changes
