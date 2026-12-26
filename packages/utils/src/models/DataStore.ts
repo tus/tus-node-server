@@ -24,8 +24,11 @@ export class DataStore extends EventEmitter {
   /**
    * Called in DELETE requests. This method just deletes the file from the store.
    * http://tus.io/protocols/resumable-upload.html#termination
+   *
+   * With `keepFinished`, the server has already checked that the upload is not finished. Stores
+   * where another request could finish it in the meantime should throw `INVALID_TERMINATION`.
    */
-  async remove(_id: string) {}
+  async remove(_id: string, _options?: {keepFinished?: boolean}) {}
 
   /**
    * Called in POST and PATCH requests to write data and return the new offset.

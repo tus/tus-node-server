@@ -14,6 +14,8 @@ import {gzipSync} from 'node:zlib'
 
 import {
   type AbortMultipartUploadCommandInput,
+  type DeleteObjectCommandInput,
+  type HeadObjectCommandInput,
   NoSuchKey,
   NoSuchUpload,
   NotFound,
@@ -392,27 +394,193 @@ describe('S3DataStore', () => {
     })
   }
 
-  it('should report a missing multipart upload as a missing file when removing it', async function () {
-    const store = this.datastore as S3Store
-    const id = shared.testId('missing-multipart-upload')
+  for (const abortsFinished of [false, true]) {
+    describe(`removing an upload, S3 ${abortsFinished ? 'accepts' : 'refuses'} to abort a finished one`, () => {
+      const {bucket: Bucket} = s3ClientConfig
 
-    // @ts-expect-error protected method
-    sinon.stub(store, 'getMetadata').resolves({
-      file: new Upload({id, size: 1, offset: 1}),
-      'upload-id': 'missing-upload-id',
-      'tus-version': '1.0.0',
-    })
+      async function createUpload(size = 10) {
+        const store = new S3Store({s3ClientConfig})
+        const id = shared.testId('remove')
+        await store.create(new Upload({id, size: 10, offset: 0}))
+        // @ts-expect-error protected method
+        const {'upload-id': UploadId} = await store.getMetadata(id)
+        await store.write(Readable.from(Buffer.alloc(size)), id, 0)
 
-    // @ts-expect-error protected property
-    sinon.stub(store.client, 'abortMultipartUpload').rejects(
-      new NoSuchUpload({
-        $metadata: {httpStatusCode: 404},
-        message: 'The specified upload does not exist.',
+        // @ts-expect-error protected property
+        const {client} = store
+        // MinIO accepts it when a multipart upload that is gone is aborted, AWS does not.
+        const abort = client.abortMultipartUpload.bind(client)
+        sinon
+          .stub(client, 'abortMultipartUpload')
+          .callsFake(async (input: AbortMultipartUploadCommandInput) => {
+            if (!abortsFinished) await client.listParts({Bucket, Key: id, UploadId})
+            return abort(input)
+          })
+        return {store, client, id}
+      }
+
+      async function objects(client: S3, id: string) {
+        const {Contents} = await client.listObjectsV2({Bucket, Prefix: id})
+        return (Contents ?? []).map(({Key}) => Key)
+      }
+
+      it('should delete a finished upload', async () => {
+        const {store, client, id} = await createUpload()
+
+        await store.remove(id)
+
+        assert.deepEqual(await objects(client, id), [])
+        await assert.rejects(store.remove(id), ERRORS.FILE_NOT_FOUND)
       })
-    )
 
-    await assert.rejects(store.remove(id), {status_code: 404})
-  })
+      it('should not delete another upload whose ID ends with .part', async () => {
+        const {store, client, id} = await createUpload()
+        const other = `${id}.part`
+        await store.create(new Upload({id: other, size: 3, offset: 0}))
+        await store.write(Readable.from(Buffer.from('abc')), other, 0)
+
+        await store.remove(id)
+
+        assert.deepEqual(await objects(client, id), [other, `${other}.info`])
+      })
+
+      it('should delete an incomplete part that was left when the upload finished', async () => {
+        const {store, client, id} = await createUpload()
+        await client.putObject({
+          Bucket,
+          Key: `${id}.part`,
+          Body: 'abc',
+          Metadata: {'tus-offset': '0'},
+        })
+
+        await store.remove(id)
+
+        assert.deepEqual(await objects(client, id), [])
+      })
+
+      for (const suffix of ['.part', '', '.info']) {
+        it(`should let a repeated call delete the rest after ID${suffix} failed`, async () => {
+          const {store, client, id} = await createUpload()
+          await client.putObject({Bucket, Key: `${id}.part`, Body: 'abc'})
+          const original = client.deleteObject.bind(client)
+          const deleteObject = sinon.stub(client, 'deleteObject').callsFake((async (
+            input: DeleteObjectCommandInput
+          ) => {
+            if (input.Key === id + suffix) throw new Error('failed')
+            return original(input)
+          }) as never)
+          // The message of S3 must not reach the client.
+          await assert.rejects(store.remove(id), ERRORS.UNKNOWN_ERROR)
+          assert.equal((await objects(client, id)).includes(`${id}.info`), true)
+
+          deleteObject.restore()
+          await store.remove(id)
+          assert.deepEqual(await objects(client, id), [])
+        })
+      }
+
+      for (const size of [4, 10]) {
+        it(`should delete ${size} of 10 bytes without the permission to list objects`, async () => {
+          const {store, client, id} = await createUpload(size)
+          const original = client.headObject.bind(client)
+          sinon.stub(client, 'headObject').callsFake((async (
+            input: HeadObjectCommandInput
+          ) => {
+            return original(input).catch(() => {
+              throw {$metadata: {httpStatusCode: 403}}
+            })
+          }) as never)
+
+          await store.remove(id)
+
+          assert.deepEqual(await objects(client, id), [])
+        })
+      }
+
+      for (const keepFinished of [false, true]) {
+        it(`should ${keepFinished ? 'keep' : 'delete'} an upload that another request finishes meanwhile`, async () => {
+          const {store, client, id} = await createUpload(4)
+          const original = client.headObject.bind(client)
+          const headObject = sinon.stub(client, 'headObject')
+          headObject.callsFake(original as never)
+          headObject.onFirstCall().callsFake((async () => {
+            await store.write(Readable.from(Buffer.alloc(6)), id, 4)
+            throw new NotFound({$metadata: {httpStatusCode: 404}, message: ''})
+          }) as never)
+
+          const removed = store.remove(id, {keepFinished})
+
+          if (keepFinished) {
+            await assert.rejects(removed, ERRORS.INVALID_TERMINATION)
+            assert.deepEqual(await objects(client, id), [id, `${id}.info`])
+          } else {
+            await removed
+            assert.deepEqual(await objects(client, id), [])
+          }
+        })
+      }
+
+      it('should let a repeated call decide after checking for the object failed', async () => {
+        const {store, client, id} = await createUpload(4)
+        const original = client.headObject.bind(client)
+        const headObject = sinon.stub(client, 'headObject')
+        let calls = 0
+        headObject.callsFake((async (input: HeadObjectCommandInput) => {
+          if (input.Key !== id) return original(input)
+          if (++calls === 2) throw new Error('failed')
+          return original(input)
+        }) as never)
+
+        await assert.rejects(store.remove(id, {keepFinished: true}), ERRORS.UNKNOWN_ERROR)
+        assert.deepEqual(await objects(client, id), [`${id}.info`])
+
+        await store.remove(id, {keepFinished: true})
+        assert.deepEqual(await objects(client, id), [])
+      })
+
+      it('should not report the message of S3 if reading `.info` fails', async () => {
+        const {store, client, id} = await createUpload(4)
+        // @ts-expect-error protected method
+        await store.clearCache(id)
+        sinon.stub(client, 'getObject').rejects(new Error('failed'))
+        await assert.rejects(store.remove(id), ERRORS.UNKNOWN_ERROR)
+      })
+
+      it('should delete a finished upload that it can not inspect', async () => {
+        const {store, client, id} = await createUpload()
+        sinon.stub(client, 'headObject').rejects({$metadata: {httpStatusCode: 403}})
+        await store.remove(id)
+        assert.deepEqual(await objects(client, id), [])
+      })
+
+      it('should keep a finished upload if asked to', async () => {
+        const {store, client, id} = await createUpload()
+        await assert.rejects(
+          store.remove(id, {keepFinished: true}),
+          ERRORS.INVALID_TERMINATION
+        )
+        assert.deepEqual(await objects(client, id), [id, `${id}.info`])
+      })
+
+      it('should keep an unfinished upload usable if its incomplete part can not be deleted', async () => {
+        const {store, client, id} = await createUpload(4)
+        const original = client.deleteObject.bind(client)
+        const deleteObject = sinon.stub(client, 'deleteObject').callsFake((async (
+          input: DeleteObjectCommandInput
+        ) => {
+          if (input.Key === `${id}.part`) throw new Error('failed')
+          return original(input)
+        }) as never)
+
+        await assert.rejects(store.remove(id), ERRORS.UNKNOWN_ERROR)
+        assert.equal((await store.getUpload(id)).offset, 4)
+
+        deleteObject.restore()
+        await store.remove(id)
+        assert.deepEqual(await objects(client, id), [])
+      })
+    })
+  }
 
   it('should reject when clearing the cache fails after removing an upload', async function () {
     const store = this.datastore as S3Store
@@ -427,8 +595,11 @@ describe('S3DataStore', () => {
     })
     // @ts-expect-error protected property
     sinon.stub(store.client, 'abortMultipartUpload').resolves({})
+    const missing = new NotFound({$metadata: {}, message: ''})
     // @ts-expect-error protected property
-    sinon.stub(store.client, 'deleteObjects').resolves({})
+    sinon.stub(store.client, 'headObject').rejects(missing)
+    // @ts-expect-error protected property
+    sinon.stub(store.client, 'deleteObject').resolves({})
     // @ts-expect-error protected method
     sinon.stub(store, 'clearCache').rejects(error)
 
@@ -1163,6 +1334,21 @@ describe('S3DataStore', () => {
       await assert.rejects(clientOf(b).headObject({Bucket: bucket, Key: id}), {
         name: 'NotFound',
       })
+    })
+
+    it('should keep a finished upload if a late write could not complete it', async () => {
+      await start(6 * MiB + minPartSize)
+      await patch(a, 6 * MiB)
+      const client = clientOf(b)
+      // A completes the upload while B waits for its answer.
+      sinon.stub(client, 'completeMultipartUpload').callsFake((async () => {
+        await patch(a, minPartSize)
+        throw Object.assign(new Error('invalid'), {name: 'InvalidPart'})
+      }) as never)
+      await assert.rejects(patch(b, minPartSize), {name: 'InvalidPart'})
+
+      assert.equal((await b.getUpload(id)).offset, data.length)
+      assert.equal((await buffer(await b.read(id))).equals(data), true)
     })
 
     it('should leave out a part that a late write added past the end', async () => {
