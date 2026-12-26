@@ -1,5 +1,15 @@
 # @tus/server
 
+## 2.4.11
+
+### Patch Changes
+
+- 200f84c: Do not send the messages of unexpected errors to clients. They can contain internal details,
+  such as paths or the AWS account. If a hook throws an error whose message clients should see,
+  give it a `status_code` or a `body`. `onResponseError` still receives the original error.
+- 5022c7c: Stop a request that is passed to `handleWeb()` when its `signal` aborts, for example because
+  the client disconnected. It kept the lock of the upload until another request asked for it.
+
 ## 2.4.10
 
 ### Patch Changes
