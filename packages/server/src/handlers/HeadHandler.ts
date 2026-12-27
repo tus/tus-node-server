@@ -4,6 +4,11 @@ import {ERRORS, Metadata, type Upload, type CancellationContext} from '@tus/util
 
 export class HeadHandler extends BaseHandler {
   async send(req: Request, context: CancellationContext, headers = new Headers()) {
+    // The Server MUST prevent the client and/or proxies from
+    // caching the response by adding the Cache-Control: no-store
+    // header to the response. Errors are sent with these headers too.
+    headers.set('Cache-Control', 'no-store')
+
     const id = this.getFileIdFromRequest(req)
     if (!id) {
       throw ERRORS.FILE_NOT_FOUND
@@ -39,10 +44,6 @@ export class HeadHandler extends BaseHandler {
 
     const res = new Response('', {status: 200, headers})
 
-    // The Server MUST prevent the client and/or proxies from
-    // caching the response by adding the Cache-Control: no-store
-    // header to the response.
-    res.headers.set('Cache-Control', 'no-store')
     // The Server MUST always include the Upload-Offset header in
     // the response for a HEAD request, even if the offset is 0
     res.headers.set('Upload-Offset', file.offset.toString())

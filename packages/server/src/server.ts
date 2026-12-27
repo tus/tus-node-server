@@ -8,6 +8,7 @@ import {
   HEADERS,
   REQUEST_METHODS,
   TUS_RESUMABLE,
+  TUS_VERSION,
 } from '@tus/utils'
 import debug from 'debug'
 import type {ServerRequest} from 'srvx'
@@ -246,7 +247,24 @@ export class Server extends EventEmitter {
     }
 
     if (invalid_headers.length > 0) {
-      return this.write(context, headers, 400, `Invalid ${invalid_headers.join(' ')}\n`)
+      let status = 400
+      if (invalid_headers.includes('tus-resumable')) {
+        // If the version specified by the Client is not supported by the Server,
+        // it MUST respond with the 412 Precondition Failed status and MUST include
+        // the Tus-Version header into the response.
+        status = 412
+        headers.set('Tus-Version', TUS_VERSION.join(','))
+      } else if (invalid_headers.includes('content-type')) {
+        // All PATCH requests MUST use Content-Type: application/offset+octet-stream,
+        // otherwise the server SHOULD return a 415 Unsupported Media Type status.
+        status = 415
+      }
+      return this.write(
+        context,
+        headers,
+        status,
+        `Invalid ${invalid_headers.join(' ')}\n`
+      )
     }
 
     // Invoke the handler for the method requested

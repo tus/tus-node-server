@@ -155,6 +155,47 @@ describe('Server', () => {
       request(listener).post('/').expect(412, 'Tus-Resumable Required\n', done)
     })
 
+    it('should 412 !OPTIONS requests with an unsupported version', async () => {
+      const {headers} = await request(listener)
+        .post(server.options.path)
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Length', '5')
+        .expect(201)
+      const file = new URL(headers.location, 'http://localhost').pathname
+      const onIncomingRequest = sinon.stub().resolves()
+      server.options.onIncomingRequest = onIncomingRequest
+
+      try {
+        const requests = [
+          request(listener).post(server.options.path).set('Upload-Length', '5'),
+          // The version decides the status if other headers are invalid too.
+          request(listener).post(server.options.path).set('Upload-Length', '-3'),
+          request(listener)
+            .patch(file)
+            .set('Upload-Offset', '0')
+            .set('Content-Type', 'application/offset+octet-stream')
+            .send('hello'),
+          request(listener).head(file),
+          request(listener).delete(file),
+        ]
+        for (const req of requests) {
+          const res = await req.set('Tus-Resumable', '0.0.1')
+          assert.equal(res.status, 412)
+          assert.equal(res.headers['tus-version'], '1.0.0')
+          assert.match(res.headers['access-control-expose-headers'], /Tus-Version/)
+        }
+        assert.equal(onIncomingRequest.callCount, 0)
+      } finally {
+        server.options.onIncomingRequest = undefined
+      }
+
+      await request(listener)
+        .head(file)
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .expect(200)
+        .expect('Upload-Offset', '0')
+    })
+
     it('should include CORS headers on 412 and validation 400 responses', async () => {
       const origin = 'https://app.example.com'
       const corsServer = new Server({
@@ -391,6 +432,34 @@ describe('Server', () => {
         .expect(404, {}, done)
     })
 
+    it('HEAD should prevent caching of 404 and 410 responses', async () => {
+      const datastore = new FileStore({directory, expirationPeriodInMilliseconds: 1})
+      const expiringListener = new Server({path: '/files', datastore}).listen()
+      const {id} = await datastore.create(
+        new Upload({
+          id: 'expired',
+          offset: 0,
+          size: 5,
+          creation_date: new Date(0).toISOString(),
+        })
+      )
+
+      try {
+        await request(expiringListener)
+          .head('/files/unknown')
+          .set('Tus-Resumable', TUS_RESUMABLE)
+          .expect(404)
+          .expect('Cache-Control', 'no-store')
+        await request(expiringListener)
+          .head(`/files/${id}`)
+          .set('Tus-Resumable', TUS_RESUMABLE)
+          .expect(410)
+          .expect('Cache-Control', 'no-store')
+      } finally {
+        expiringListener.close()
+      }
+    })
+
     it('POST should require Upload-Length header', (done) => {
       request(listener)
         .post(server.options.path)
@@ -412,6 +481,16 @@ describe('Server', () => {
         .set('Tus-Resumable', TUS_RESUMABLE)
         .set('Upload-Metadata', '')
         .expect(400, 'Invalid upload-metadata\n', done)
+    })
+
+    it('PATCH should 415 an unsupported Content-Type', (done) => {
+      request(listener)
+        .patch(`${server.options.path}/123`)
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Offset', '0')
+        .set('Content-Type', 'text/plain')
+        .send('hello')
+        .expect(415, 'Invalid content-type\n', done)
     })
 
     it('DELETE should return 404 when file does not exist', (done) => {
@@ -641,7 +720,7 @@ describe('Server', () => {
           },
           Buffer.alloc(1024 * 1024)
         )
-        assert.equal(rejected.status, 400)
+        assert.equal(rejected.status, 415)
         const next = await send('HEAD', {'Tus-Resumable': TUS_RESUMABLE})
         assert.deepEqual(next, {status: 404, reused: true})
       } finally {
@@ -724,7 +803,7 @@ describe('Server', () => {
         .set('Upload-Offset', '0')
         .set('Content-Type', 'text/plain')
         .send('hello')
-        .expect(400, 'Invalid content-type\n')
+        .expect(415, 'Invalid content-type\n')
     })
 
     it('should return a wildcard origin if allowedOrigins is undefined', async () => {
