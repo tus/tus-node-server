@@ -432,6 +432,34 @@ describe('Server', () => {
         .expect(404, {}, done)
     })
 
+    it('HEAD should prevent caching of 404 and 410 responses', async () => {
+      const datastore = new FileStore({directory, expirationPeriodInMilliseconds: 1})
+      const expiringListener = new Server({path: '/files', datastore}).listen()
+      const {id} = await datastore.create(
+        new Upload({
+          id: 'expired',
+          offset: 0,
+          size: 5,
+          creation_date: new Date(0).toISOString(),
+        })
+      )
+
+      try {
+        await request(expiringListener)
+          .head('/files/unknown')
+          .set('Tus-Resumable', TUS_RESUMABLE)
+          .expect(404)
+          .expect('Cache-Control', 'no-store')
+        await request(expiringListener)
+          .head(`/files/${id}`)
+          .set('Tus-Resumable', TUS_RESUMABLE)
+          .expect(410)
+          .expect('Cache-Control', 'no-store')
+      } finally {
+        expiringListener.close()
+      }
+    })
+
     it('POST should require Upload-Length header', (done) => {
       request(listener)
         .post(server.options.path)
