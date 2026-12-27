@@ -133,6 +133,8 @@ export class AzureStore extends DataStore {
     // so we need to decode it separately
     const upload = new Upload({
       ...storedUpload,
+      // The stored offset is outdated if the metadata could not be saved after an append.
+      offset: propertyData.contentLength ?? storedUpload.offset,
       metadata: storedUpload.metadata ? Metadata.parse(storedUpload.metadata) : {},
     })
 
@@ -213,51 +215,86 @@ export class AzureStore extends DataStore {
     const appendBlobClient = this.containerClient.getAppendBlobClient(id)
     const upload = await this.getMetadata(appendBlobClient)
 
-    // biome-ignore lint/suspicious/noAsyncPromiseExecutor: async needed for sequential blob operations
-    return new Promise(async (resolve, reject) => {
-      if (offset < upload.offset) {
-        //duplicate request scenario, dont want to write the same data
-        return resolve(upload.offset)
-      }
+    // The server compares the offsets, too, but the upload can have changed since then.
+    if (offset !== upload.offset) {
+      throw ERRORS.INVALID_OFFSET
+    }
 
+    const bufs: Buffer[] = []
+    try {
+      // This also throws if the stream failed before, while the metadata was loaded.
+      for await (const chunk of stream) {
+        bufs.push(chunk)
+      }
+    } catch (error) {
+      log('Error while reading the request.', error)
+      throw ERRORS.UNKNOWN_ERROR
+    }
+
+    const buf = Buffer.concat(bufs)
+    const newOffset = offset + buf.length
+    if (buf.length > 0) {
       try {
-        const bufs: Buffer[] = []
-
-        stream.on('data', async (chunk: Buffer) => {
-          if (stream.destroyed) {
-            return reject(ERRORS.ABORTED)
-          }
-
-          bufs.push(chunk)
+        // Without the condition, a retry could append the same data twice.
+        await appendBlobClient.appendBlock(buf, buf.length, {
+          conditions: {appendPosition: offset},
         })
-
-        stream.on('end', async () => {
-          const buf = Buffer.concat(bufs)
-
-          if (buf.length > 0) {
-            await appendBlobClient.appendBlock(buf, buf.length)
-          }
-
-          upload.offset = upload.offset + buf.length
-          log(`saved offset is [${upload.offset}]`)
-
-          await this.saveMetadata(appendBlobClient, upload)
-
-          if (upload.offset === upload.size) {
-            await this.cache.delete(appendBlobClient.url)
-            log(`file upload completed successfully [${id}]`)
-          }
-
-          return resolve(upload.offset)
-        })
-
-        stream.on('error', async () => {
-          return reject(ERRORS.UNKNOWN_ERROR)
-        })
-      } catch {
-        return reject('something went wrong while writing the file.')
+      } catch (error) {
+        log('Error while appending the data.', error)
+        await this.clearCache(appendBlobClient)
+        // The response can be lost although the data was stored. The blob is up to date then.
+        if (await this.endsWith(appendBlobClient, buf, offset)) {
+          return newOffset
+        }
+        // 412: the blob does not end at the offset.
+        throw (error as {statusCode?: number}).statusCode === 412
+          ? ERRORS.INVALID_OFFSET
+          : error
       }
-    })
+    }
+
+    upload.offset = newOffset
+    log(`saved offset is [${newOffset}]`)
+
+    try {
+      await this.saveMetadata(appendBlobClient, upload)
+    } catch (error) {
+      // The data is stored, and getMetadata uses the length of the blob as the offset.
+      log('Error while saving the metadata.', error)
+      await this.clearCache(appendBlobClient)
+    }
+
+    if (newOffset === upload.size) {
+      await this.clearCache(appendBlobClient)
+      log(`file upload completed successfully [${id}]`)
+    }
+
+    return newOffset
+  }
+
+  /** Whether the blob has exactly this data from the offset to its end. */
+  private async endsWith(
+    appendBlobClient: AppendBlobClient,
+    data: Buffer,
+    offset: number
+  ) {
+    try {
+      const {contentLength} = await appendBlobClient.getProperties()
+      if (contentLength !== offset + data.length) return false
+      const stored = await appendBlobClient.downloadToBuffer(offset, data.length)
+      return stored.equals(data)
+    } catch (error) {
+      log('Error while reading the stored data.', error)
+      return false
+    }
+  }
+
+  private async clearCache(appendBlobClient: AppendBlobClient) {
+    try {
+      await this.cache.delete(appendBlobClient.url)
+    } catch (error) {
+      log('Error while clearing the cache.', error)
+    }
   }
 
   public async declareUploadLength(id: string, upload_length: number) {
