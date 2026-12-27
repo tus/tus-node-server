@@ -155,6 +155,47 @@ describe('Server', () => {
       request(listener).post('/').expect(412, 'Tus-Resumable Required\n', done)
     })
 
+    it('should 412 !OPTIONS requests with an unsupported version', async () => {
+      const {headers} = await request(listener)
+        .post(server.options.path)
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Length', '5')
+        .expect(201)
+      const file = new URL(headers.location, 'http://localhost').pathname
+      const onIncomingRequest = sinon.stub().resolves()
+      server.options.onIncomingRequest = onIncomingRequest
+
+      try {
+        const requests = [
+          request(listener).post(server.options.path).set('Upload-Length', '5'),
+          // The version decides the status if other headers are invalid too.
+          request(listener).post(server.options.path).set('Upload-Length', '-3'),
+          request(listener)
+            .patch(file)
+            .set('Upload-Offset', '0')
+            .set('Content-Type', 'application/offset+octet-stream')
+            .send('hello'),
+          request(listener).head(file),
+          request(listener).delete(file),
+        ]
+        for (const req of requests) {
+          const res = await req.set('Tus-Resumable', '0.0.1')
+          assert.equal(res.status, 412)
+          assert.equal(res.headers['tus-version'], '1.0.0')
+          assert.match(res.headers['access-control-expose-headers'], /Tus-Version/)
+        }
+        assert.equal(onIncomingRequest.callCount, 0)
+      } finally {
+        server.options.onIncomingRequest = undefined
+      }
+
+      await request(listener)
+        .head(file)
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .expect(200)
+        .expect('Upload-Offset', '0')
+    })
+
     it('should include CORS headers on 412 and validation 400 responses', async () => {
       const origin = 'https://app.example.com'
       const corsServer = new Server({
