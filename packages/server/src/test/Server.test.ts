@@ -483,6 +483,16 @@ describe('Server', () => {
         .expect(400, 'Invalid upload-metadata\n', done)
     })
 
+    it('PATCH should 415 an unsupported Content-Type', (done) => {
+      request(listener)
+        .patch(`${server.options.path}/123`)
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Offset', '0')
+        .set('Content-Type', 'text/plain')
+        .send('hello')
+        .expect(415, 'Invalid content-type\n', done)
+    })
+
     it('DELETE should return 404 when file does not exist', (done) => {
       request(server.listen())
         .delete(`${server.options.path}/123`)
@@ -710,7 +720,7 @@ describe('Server', () => {
           },
           Buffer.alloc(1024 * 1024)
         )
-        assert.equal(rejected.status, 400)
+        assert.equal(rejected.status, 415)
         const next = await send('HEAD', {'Tus-Resumable': TUS_RESUMABLE})
         assert.deepEqual(next, {status: 404, reused: true})
       } finally {
@@ -793,7 +803,7 @@ describe('Server', () => {
         .set('Upload-Offset', '0')
         .set('Content-Type', 'text/plain')
         .send('hello')
-        .expect(400, 'Invalid content-type\n')
+        .expect(415, 'Invalid content-type\n')
     })
 
     it('should return a wildcard origin if allowedOrigins is undefined', async () => {

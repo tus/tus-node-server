@@ -254,6 +254,10 @@ export class Server extends EventEmitter {
         // the Tus-Version header into the response.
         status = 412
         headers.set('Tus-Version', TUS_VERSION.join(','))
+      } else if (invalid_headers.includes('content-type')) {
+        // All PATCH requests MUST use Content-Type: application/offset+octet-stream,
+        // otherwise the server SHOULD return a 415 Unsupported Media Type status.
+        status = 415
       }
       return this.write(
         context,
