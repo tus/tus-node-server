@@ -190,6 +190,12 @@ returned to the client
 
 This can be used to implement post-processing validation.
 
+This function can run more than once for the same upload, also at the same time, so make it
+idempotent. A `PATCH` request without data at the end of a finished upload runs it again,
+for example when a client did not get the last response. This is also the only way to run it
+again after it failed, until the upload expires. Do not rely on clients for that: many send
+a `HEAD` request first, see that all data was received, and consider the upload done.
+
 #### `options.onIncomingRequest`
 
 `onIncomingRequest` is a middleware function invoked before the built-in handlers
@@ -313,6 +319,9 @@ import {EVENTS} from '@tus/server'
 // ...
 server.on(EVENTS.POST_FINISH, (req, res, upload => {})
 ```
+
+Like [`onUploadFinish`](#optionsonuploadfinish), it can be called more than once for the same
+upload. It is not called when `onUploadFinish` throws.
 
 #### `POST_TERMINATE`
 
