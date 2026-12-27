@@ -14,9 +14,17 @@ export class MaxFileExceededError extends Error {
   }
 }
 
+/**
+ * Fails when more than `maxSize` bytes are written.
+ *
+ * The chunk that reaches the limit is only passed on once the source has ended. A store
+ * would otherwise have a complete upload when more data follows, although the request fails.
+ */
 export class StreamLimiter extends Transform {
   private maxSize: number
   private currentSize = 0
+  /** The chunk that reached `maxSize`. Not copied, like any chunk that a stream buffers. */
+  private lastChunk?: Buffer
 
   constructor(maxSize: number) {
     super()
@@ -31,8 +39,15 @@ export class StreamLimiter extends Transform {
     this.currentSize += chunk.length
     if (this.currentSize > this.maxSize) {
       callback(new MaxFileExceededError())
+    } else if (this.currentSize === this.maxSize && chunk.length > 0) {
+      this.lastChunk = chunk
+      callback()
     } else {
       callback(null, chunk)
     }
+  }
+
+  _flush(callback: TransformCallback): void {
+    callback(null, this.lastChunk)
   }
 }

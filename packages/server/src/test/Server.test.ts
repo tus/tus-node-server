@@ -1427,6 +1427,79 @@ describe('Server', () => {
         })
     })
 
+    for (const deferred of [false, true]) {
+      it(`should call onUploadFinish after an oversized PATCH is resumed (${deferred ? 'deferred' : 'known'} length)`, async () => {
+        const onUploadFinish = sinon.stub().resolves()
+        const finished = sinon.spy()
+        const server = new Server({
+          path: '/files',
+          datastore: new FileStore({directory}),
+          onUploadFinish,
+        })
+        server.on(EVENTS.POST_FINISH, finished)
+        const send = (
+          method: string,
+          url: string,
+          headers = {},
+          body?: string | ReadableStream
+        ) =>
+          server.handleWeb(
+            new Request(url, {
+              method,
+              headers: {'Tus-Resumable': TUS_RESUMABLE, ...headers},
+              body,
+              duplex: 'half',
+            })
+          )
+        const patch = {'Content-Type': 'application/offset+octet-stream'}
+        const length = {'Upload-Length': '10'}
+
+        const created = await send(
+          'POST',
+          'http://localhost/files',
+          deferred ? {'Upload-Defer-Length': '1'} : length
+        )
+        const url = created.headers.get('Location') as string
+
+        // Without a Content-Length, the server only notices the third chunk when it arrives.
+        const oversized = await send(
+          'PATCH',
+          url,
+          {...patch, ...(deferred ? length : {}), 'Upload-Offset': '0'},
+          new ReadableStream({
+            async start(controller) {
+              for (const chunk of ['01234', '56789', 'A']) {
+                controller.enqueue(Buffer.from(chunk))
+                await sleep(20)
+              }
+              controller.close()
+            },
+          })
+        )
+        assert.equal(oversized.status, 413)
+        assert.equal(onUploadFinish.callCount, 0)
+
+        // A client that sees all bytes here is done and sends no other request.
+        const head = await send('HEAD', url)
+        assert.equal(head.status, 200)
+        const offset = Number.parseInt(head.headers.get('Upload-Offset') as string, 10)
+        assert.ok(offset < 10, `the upload should not look finished at ${offset}`)
+
+        const resumed = await send(
+          'PATCH',
+          url,
+          {...patch, 'Upload-Offset': String(offset)},
+          '0123456789'.slice(offset)
+        )
+        assert.equal(resumed.status, 204)
+        assert.equal(onUploadFinish.callCount, 1)
+        assert.equal(finished.callCount, 1)
+
+        const id = url.split('/').pop() as string
+        assert.equal(await fs.readFile(path.join(directory, id), 'utf8'), '0123456789')
+      })
+    }
+
     it('should fire onResponseError hook when an error is thrown', async () => {
       const spy = sinon.spy()
       const server = new Server({
