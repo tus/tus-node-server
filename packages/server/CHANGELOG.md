@@ -1,5 +1,16 @@
 # @tus/server
 
+## 2.4.12
+
+### Patch Changes
+
+- 97054c1: Send `Cache-Control: no-store` with error responses to `HEAD` requests too. Caches may store
+  a 404 or 410 without it.
+- 97054c1: Respond with 415 instead of 400 to `PATCH` requests with another `Content-Type` than
+  `application/offset+octet-stream`, as the protocol recommends.
+- 97054c1: Respond with 412 and `Tus-Version` when the version in `Tus-Resumable` is not supported, as
+  the protocol requires. It answered 400 without `Tus-Version`.
+
 ## 2.4.11
 
 ### Patch Changes
