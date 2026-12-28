@@ -36,6 +36,28 @@ describe('GCSStore', () => {
   // Termination extension not implemented yet
   // shared.shouldRemoveUploads()
   shared.shouldWriteUploads()
+  it('should append to an upload without a length', async function () {
+    const datastore: GCSStore = this.datastore
+    const id = `${shared.testId('deferred-append')}.txt`
+    try {
+      await datastore.create(new Upload({id, offset: 0, metadata: {filename: 'a.txt'}}))
+      assert.equal(await datastore.write(Readable.from([Buffer.from('01234')]), id, 0), 5)
+      assert.equal(
+        await datastore.write(Readable.from([Buffer.from('56789')]), id, 5),
+        10
+      )
+
+      const upload = await datastore.getUpload(id)
+      assert.equal(upload.offset, 10)
+      assert.equal(upload.size, undefined)
+      assert.equal(upload.metadata?.filename, 'a.txt')
+      const [data] = await datastore.bucket.file(id).download()
+      assert.equal(data.toString(), '0123456789')
+    } finally {
+      await datastore.bucket.file(id).delete({ignoreNotFound: true})
+    }
+  })
+
   it('should preserve content type and tus metadata after an empty write', async function () {
     const datastore: GCSStore = this.datastore
     const upload = new Upload({
