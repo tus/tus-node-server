@@ -158,11 +158,21 @@ uploads using a single server. When running multiple instances of the server, yo
 provide a locker implementation that is shared between all instances (such as a
 `RedisLocker`).
 
+If you write your own locker, `lock()` must give up after a while and reject with
+`ERRORS.ERR_LOCK_TIMEOUT` from `@tus/server`.
+[`server.cleanUpExpiredUploads()`](#servercleanupexpireduploads) skips uploads that reject
+with it, but treats any other error as a failure. It waits for as long as `lock()` does.
+
 #### `options.disableTerminationForFinishedUploads`
 
 Disallow the
 [termination extension](https://tus.io/protocols/resumable-upload#termination) for
 finished uploads. (`boolean`)
+
+This is off by default, so anyone who can send a `DELETE` request to the URL of a finished
+upload can delete the stored file. Turn it on, or reject those requests in
+[`options.onIncomingRequest`](#optionsonincomingrequest), if clients should not be able to do
+that.
 
 #### `options.onUploadCreate`
 
@@ -225,6 +235,13 @@ Use this to integrate into your existing Node.js server.
 
 This handler converts `http.IncomingMessage`/`http.ServerResponse` to `Request`/`Response`.
 You can still access the Node.js versions via `req.runtime.node.req`/`req.runtime.node.res` in the hooks.
+
+As the tus protocol requires, the `X-HTTP-Method-Override` header replaces the method of a
+request, so a `POST` request can be handled as a `DELETE`. This also applies to `handleWeb`.
+If a proxy or middleware in front of the server blocks requests by their method, block this
+header there too, or check `req.method` in
+[`options.onIncomingRequest`](#optionsonincomingrequest), which has the replaced method.
+Clients must only send the header with requests whose method it should replace.
 
 #### `server.handleWeb(req: Request)`
 
@@ -524,6 +541,8 @@ const tusServer = new Server({
   // `path` needs to match the route declared by the next file router
   // ie /api/upload
   path: "/api/upload",
+  // Without this, upload URLs start with http://, which browsers block on HTTPS pages
+  relativeLocation: true,
   datastore: new FileStore({ directory: "./files" }),
 });
 
@@ -544,6 +563,8 @@ const server = new Server({
   // `path` needs to match the route declared by the next file router
   // ie /api/upload
   path: "/api/upload",
+  // Without this, upload URLs start with http://, which browsers block on HTTPS pages
+  relativeLocation: true,
   datastore: new FileStore({ directory: "./files" }),
 });
 
@@ -568,6 +589,8 @@ import { FileStore } from "@tus/file-store";
 
 const tusServer = new Server({
   path: "/files",
+  // Without this, upload URLs start with http://, which browsers block on HTTPS pages
+  relativeLocation: true,
   datastore: new FileStore({ directory: "./files" }),
 });
 
