@@ -531,7 +531,7 @@ const tusServer = new Server({
   // `path` needs to match the route declared by the next file router
   // ie /api/upload
   path: "/api/upload",
-  // Needed when the site is served over HTTPS
+  // Optional: return `/path/id` as the upload URL, which works on both HTTP and HTTPS
   relativeLocation: true,
   datastore: new FileStore({ directory: "./files" }),
 });
@@ -553,7 +553,7 @@ const server = new Server({
   // `path` needs to match the route declared by the next file router
   // ie /api/upload
   path: "/api/upload",
-  // Needed when the site is served over HTTPS
+  // Optional: return `/path/id` as the upload URL, which works on both HTTP and HTTPS
   relativeLocation: true,
   datastore: new FileStore({ directory: "./files" }),
 });
@@ -579,7 +579,7 @@ import { FileStore } from "@tus/file-store";
 
 const tusServer = new Server({
   path: "/files",
-  // Needed when the site is served over HTTPS
+  // Optional: return `/path/id` as the upload URL, which works on both HTTP and HTTPS
   relativeLocation: true,
   datastore: new FileStore({ directory: "./files" }),
 });
