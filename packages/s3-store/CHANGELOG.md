@@ -18,10 +18,6 @@
   `disableTerminationForFinishedUploads` if clients should not be able to delete finished
   uploads. If S3 fails to delete something, another `DELETE` can now remove the rest.
   
-  **This can delete data that was kept before.** On AWS, anyone who can send a `DELETE` request
-  to the URL of a finished upload can now delete the stored file, unless
-  `disableTerminationForFinishedUploads` is set.
-  
   An upload that another request has finished is no longer deleted when a late request fails
   to complete it on S3 servers such as MinIO.
 - Updated dependencies [9fbf6d3]

@@ -29,9 +29,6 @@
 - 200f84c: Do not send the messages of unexpected errors to clients. They can contain internal details,
   such as paths or the AWS account. If a hook throws an error whose message clients should see,
   give it a `status_code` or a `body`. `onResponseError` still receives the original error.
-  
-  **This can affect existing setups.** If a hook throws `new Error('Too large')`, clients now
-  only get the general text for status 500.
 - 5022c7c: Stop a request that is passed to `handleWeb()` when its `signal` aborts, for example because
   the client disconnected. It kept the lock of the upload until another request asked for it.
 
@@ -50,10 +47,6 @@
   behind, because S3 has no multipart upload to abort anymore. Set
   `disableTerminationForFinishedUploads` if clients should not be able to delete finished
   uploads. If S3 fails to delete something, another `DELETE` can now remove the rest.
-  
-  **This can delete data that was kept before.** On AWS, anyone who can send a `DELETE` request
-  to the URL of a finished upload can now delete the stored file, unless
-  `disableTerminationForFinishedUploads` is set.
   
   An upload that another request has finished is no longer deleted when a late request fails
   to complete it on S3 servers such as MinIO.
@@ -88,10 +81,6 @@
 - a840c2b: Respect the `X-HTTP-Method-Override` header again. Since 2.0.0 the server ignored it, so
   clients that cannot send `PATCH` requests, such as tus-java-client outside Android, could not
   upload.
-  
-  **This can affect existing setups.** A `POST` request with this header can be handled as a
-  `DELETE`, so a proxy that only blocks requests by their method does not stop it. Clients that
-  send the header with every request can no longer create uploads.
 - Updated dependencies [ad4477e]
   - @tus/utils@0.7.5
 
