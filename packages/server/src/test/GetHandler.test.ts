@@ -144,6 +144,24 @@ describe('GetHandler', () => {
       })
     })
 
+    it('should return an encoded filename when it has non-ASCII characters', async () => {
+      const store = sinon.createStubInstance(FileStore)
+      const metadata = {filetype: 'image/png', filename: "it’s Zoë's 猫 (1).png"}
+      store.getUpload.resolves(new Upload({id: '1234', offset: 1, size: 1, metadata}))
+      // @ts-expect-error should
+      store.read.returns(stream.Readable.from(Buffer.alloc(1), {objectMode: false}))
+      const handler = new GetHandler(store, {path, locker: new MemoryLocker()})
+      req = new Request(`http://localhost${path}/1234`, {method: 'GET'})
+
+      const res = await handler.send(req, context)
+
+      assert.equal(res.status, 200)
+      assert.equal(
+        res.headers.get('Content-Disposition'),
+        `inline; filename="it_s Zo_'s _ (1).png"; filename*=UTF-8''it%E2%80%99s%20Zo%C3%AB%27s%20%E7%8C%AB%20%281%29.png`
+      )
+    })
+
     it('should return headers force download when filetype is not in whitelist', () => {
       const fakeStore = sinon.stub(new DataStore())
       const handler = new GetHandler(fakeStore, serverOptions)
