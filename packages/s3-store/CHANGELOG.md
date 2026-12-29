@@ -1,5 +1,21 @@
 # @tus/s3-store
 
+## 2.1.6
+
+### Patch Changes
+
+- 4438540: Do not report an upload as finished while its object is missing. If S3 stored all bytes but
+  completing the multipart upload failed, `HEAD` returned the full offset, so clients reported
+  success without an object. `HEAD` now completes such an upload first, and fails if that fails.
+  This needs the version of `@tus/server` that is released together with this one. As before,
+  `onUploadFinish` does not run for a `HEAD` request.
+  
+  A `PATCH` or `POST` also no longer fails if S3 completed the upload, but its answer was lost and
+  the retry of the AWS SDK found no multipart upload. It succeeds if the object has the parts of this
+  request, and `onUploadFinish` runs.
+- Updated dependencies [4438540]
+  - @tus/utils@0.7.8
+
 ## 2.1.5
 
 ### Patch Changes

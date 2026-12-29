@@ -1,5 +1,16 @@
 # @tus/server
 
+## 2.4.14
+
+### Patch Changes
+
+- 4438540: Stores can set `needsCompletion` on the upload that `getUpload` returns, if all bytes are stored
+  but the upload still has to be finished. `HEAD` requests then finish it with an empty `write`
+  before they report the offset, or respond with 410 if it expired. Nothing changes for stores that
+  do not set it.
+- Updated dependencies [4438540]
+  - @tus/utils@0.7.8
+
 ## 2.4.13
 
 ### Patch Changes
