@@ -140,7 +140,17 @@ export class GetHandler extends BaseHandler {
 
     // Add a filename to Content-Disposition if one is available in the metadata
     if (filename) {
-      contentDisposition += `; filename=${this.quote(filename)}`
+      const asciiFilename = filename.replace(/[^\x20-\x7e]/gu, '_')
+      contentDisposition += `; filename=${this.quote(asciiFilename)}`
+
+      // A header can't hold every character, so the real name goes in `filename*`
+      // See https://datatracker.ietf.org/doc/html/rfc6266#section-5
+      if (asciiFilename !== filename) {
+        contentDisposition += `; filename*=UTF-8''${encodeURIComponent(filename).replace(
+          /['()*]/g,
+          (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`
+        )}`
+      }
     }
 
     return {
