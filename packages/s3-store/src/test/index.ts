@@ -513,8 +513,10 @@ describe('S3DataStore', () => {
         assert.equal((await upload.send('HEAD')).status, 500)
 
         upload.complete.restore()
-        await assertFinishedByHead(upload, data)
         assert.equal(upload.onUploadFinish.callCount, 0)
+        // Only the request that completes it runs the hook.
+        await Promise.all([1, 2, 3].map(() => assertFinishedByHead(upload, data)))
+        assert.equal(upload.onUploadFinish.callCount, 1)
 
         // Nothing is left to do, so this only costs what reading the upload does. The first
         // read fills the cache.
