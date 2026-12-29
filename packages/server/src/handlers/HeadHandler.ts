@@ -1,3 +1,5 @@
+import {Readable} from 'node:stream'
+
 import {BaseHandler} from './BaseHandler.js'
 
 import {ERRORS, Metadata, type Upload, type CancellationContext} from '@tus/utils'
@@ -23,23 +25,30 @@ export class HeadHandler extends BaseHandler {
     let file: Upload
     try {
       file = await this.store.getUpload(id)
+
+      // If a Client does attempt to resume an upload which has since
+      // been removed by the Server, the Server SHOULD respond with the
+      // with the 404 Not Found or 410 Gone status. The latter one SHOULD
+      // be used if the Server is keeping track of expired uploads.
+      const now = new Date()
+      if (
+        (file.offset !== file.size || file.needsCompletion) &&
+        this.store.hasExtension('expiration') &&
+        this.store.getExpiration() > 0 &&
+        file.creation_date &&
+        now >
+          new Date(new Date(file.creation_date).getTime() + this.store.getExpiration())
+      ) {
+        throw ERRORS.FILE_NO_LONGER_EXISTS
+      }
+
+      // Clients take an offset that equals the length for success and send nothing more.
+      // So finish the upload first, and fail if that fails.
+      if (file.needsCompletion) {
+        file.offset = await this.store.write(Readable.from([]), id, file.offset)
+      }
     } finally {
       await lock.unlock()
-    }
-
-    // If a Client does attempt to resume an upload which has since
-    // been removed by the Server, the Server SHOULD respond with the
-    // with the 404 Not Found or 410 Gone status. The latter one SHOULD
-    // be used if the Server is keeping track of expired uploads.
-    const now = new Date()
-    if (
-      file.offset !== file.size &&
-      this.store.hasExtension('expiration') &&
-      this.store.getExpiration() > 0 &&
-      file.creation_date &&
-      now > new Date(new Date(file.creation_date).getTime() + this.store.getExpiration())
-    ) {
-      throw ERRORS.FILE_NO_LONGER_EXISTS
     }
 
     const res = new Response('', {status: 200, headers})

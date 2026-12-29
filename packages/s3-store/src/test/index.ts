@@ -450,6 +450,177 @@ describe('S3DataStore', () => {
     })
   }
 
+  describe('an upload that has all its bytes when completing it fails', () => {
+    async function start(
+      size: number | undefined,
+      store = new S3Store({s3ClientConfig})
+    ) {
+      const id = shared.testId('failed-completion')
+      const onUploadFinish = sinon.spy(async () => {})
+      const server = new TusServer({path: '/files', datastore: store, onUploadFinish})
+      const send = (method: string, headers = {}, body?: string) =>
+        server.handleWeb(
+          new Request(`http://localhost/files/${id}`, {
+            method,
+            headers: {'Tus-Resumable': '1.0.0', ...headers},
+            body,
+          })
+        )
+      const patch = (body: string, offset = 0, headers = {}) =>
+        send(
+          'PATCH',
+          {
+            'Upload-Offset': String(offset),
+            'Content-Type': 'application/offset+octet-stream',
+            ...headers,
+          },
+          body
+        )
+      await store.create(new Upload({id, size, offset: 0}))
+      // @ts-expect-error protected property
+      const client: S3 = store.client
+      return {store, client, id, onUploadFinish, send, patch}
+    }
+
+    // Stores all bytes, but not the object.
+    async function failCompletion(data: string, store?: S3Store) {
+      const upload = await start(data.length, store)
+      const complete = sinon.stub(upload.client, 'completeMultipartUpload')
+      complete.rejects(new Error('InternalError'))
+      assert.equal((await upload.patch(data)).status, 500)
+      return {...upload, complete}
+    }
+
+    async function assertFinishedByHead(
+      {send, store, id}: Awaited<ReturnType<typeof start>>,
+      data: string
+    ) {
+      const response = await send('HEAD')
+      assert.equal(response.status, 200)
+      assert.equal(response.headers.get('Upload-Offset'), String(data.length))
+      assert.equal((await buffer(await store.read(id))).toString(), data)
+    }
+
+    afterEach(() => {
+      sinon.restore()
+    })
+
+    for (const data of ['', '0123456789']) {
+      it(`should complete ${data.length} bytes before HEAD reports them all`, async () => {
+        const upload = await failCompletion(data)
+
+        // Clients take an offset that equals the length for success.
+        assert.equal((await upload.send('HEAD')).status, 500)
+
+        upload.complete.restore()
+        await assertFinishedByHead(upload, data)
+        assert.equal(upload.onUploadFinish.callCount, 0)
+
+        // Nothing is left to do, so this only costs what reading the upload does. The first
+        // read fills the cache.
+        await upload.store.getUpload(upload.id)
+        const sent = sinon.spy(upload.client, 'send')
+        await upload.store.getUpload(upload.id)
+        const reading = sent.callCount
+        sent.resetHistory()
+        assert.equal((await upload.send('HEAD')).status, 200)
+        assert.equal(sent.callCount, reading)
+      })
+    }
+
+    it('should not complete it for GET or a PATCH with a wrong offset', async () => {
+      const upload = await failCompletion('0123456789')
+      upload.complete.resetHistory()
+      const uploadPart = sinon.spy(upload.client, 'uploadPart')
+      const putObject = sinon.spy(upload.client, 'putObject')
+
+      assert.notEqual((await upload.send('GET')).status, 200)
+      assert.equal((await upload.patch('0123456789')).status, 409)
+
+      for (const call of [upload.complete, uploadPart, putObject]) {
+        assert.equal(call.callCount, 0)
+      }
+      upload.complete.restore()
+      await assertFinishedByHead(upload, '0123456789')
+    })
+
+    it('should not complete it after it expired', async () => {
+      const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
+      const {send, patch, complete} = await failCompletion('0123456789', store)
+      complete.resetHistory()
+      sinon.stub(store, 'getExpiration').returns(1)
+
+      assert.equal((await send('HEAD')).status, 410)
+      assert.equal((await patch('', 10)).status, 410)
+      assert.equal(complete.callCount, 0)
+    })
+
+    it('should complete it if the subclass reads the upload in write', async () => {
+      class ReadingStore extends S3Store {
+        async write(...args: Parameters<S3Store['write']>) {
+          await this.getUpload(args[1])
+          return super.write(...args)
+        }
+      }
+      const upload = await failCompletion('', new ReadingStore({s3ClientConfig}))
+      upload.complete.restore()
+      await assertFinishedByHead(upload, '')
+    })
+
+    it('should complete it from an incomplete part while GET requests read it', async () => {
+      const upload = await start(undefined)
+      const {client, patch, send} = upload
+      assert.equal((await patch('0123456789')).status, 204)
+      const uploadPart = client.uploadPart.bind(client)
+      const stub = sinon.stub(client, 'uploadPart').rejects(new Error('InternalError'))
+      assert.equal((await patch('', 10, {'Upload-Length': '10'})).status, 500)
+      assert.equal((await send('HEAD')).status, 500)
+
+      // GET reads the upload before and after the last bytes become a part. It has no lock
+      // for that, but then waits for the one that HEAD holds.
+      const getUpload = sinon.spy(upload.store, 'getUpload')
+      const responses: Promise<Response>[] = []
+      const get = async () => {
+        const calls = getUpload.callCount
+        responses.push(send('GET'))
+        while (getUpload.callCount === calls) await sleep(1)
+        await getUpload.lastCall.returnValue
+      }
+      stub.callsFake((async (input: never) => {
+        await get()
+        const part = await uploadPart(input)
+        await get()
+        return part
+      }) as never)
+      stub.resetHistory()
+      await assertFinishedByHead(upload, '0123456789')
+      assert.equal(stub.callCount, 1)
+      for (const response of await Promise.all(responses)) {
+        assert.equal(await response.text(), '0123456789')
+      }
+    })
+
+    for (const object of ['the', 'another', 'no']) {
+      it(`should ${object === 'the' ? 'succeed' : 'fail'} if S3 has no multipart upload and ${object} object`, async () => {
+        const {client, id, onUploadFinish, patch} = await start(10)
+        const complete = client.completeMultipartUpload.bind(client)
+        // The first answer is lost, and the SDK gets this one when it tries again.
+        sinon.stub(client, 'completeMultipartUpload').callsFake((async (input: never) => {
+          if (object === 'the') await complete(input)
+          if (object === 'another') {
+            // A request that lost its lock can complete the upload with its own data.
+            const Bucket = s3ClientConfig.bucket
+            await client.putObject({Bucket, Key: id, Body: 'abcdefghij'})
+          }
+          throw new NoSuchUpload({message: 'gone', $metadata: {}})
+        }) as never)
+
+        assert.equal((await patch('0123456789')).status, object === 'the' ? 204 : 500)
+        assert.equal(onUploadFinish.callCount, object === 'the' ? 1 : 0)
+      })
+    }
+  })
+
   it('should mark an upload as completed with an empty write if that failed before', async () => {
     const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
     const id = shared.testId('complete-later')

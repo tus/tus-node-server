@@ -90,6 +90,43 @@ describe('HeadHandler', () => {
     assert.equal(res.headers.has('Upload-Metadata'), false)
   })
 
+  describe('an upload that needs completion', () => {
+    const upload = {id: '1234', offset: 4, size: 4}
+
+    beforeEach(() => {
+      fake_store.write.reset()
+    })
+
+    it('should finish it with an empty write before it releases the lock', async () => {
+      const locker = new MemoryLocker()
+      const handler = new HeadHandler(fake_store, {relativeLocation: true, path, locker})
+      fake_store.getUpload.resolves(new Upload({...upload, needsCompletion: true}))
+      fake_store.write.callsFake(async (stream, id, offset) => {
+        assert.equal(locker.locks.has('1234'), true)
+        assert.deepEqual(await stream.toArray(), [])
+        assert.deepEqual([id, offset], ['1234', 4])
+        return offset
+      })
+      const res = await handler.send(req, context)
+      assert.equal(res.headers.get('Upload-Offset'), '4')
+      assert.equal(fake_store.write.callCount, 1)
+      assert.equal(locker.locks.size, 0)
+    })
+
+    it('should fail if that fails', () => {
+      fake_store.getUpload.resolves(new Upload({...upload, needsCompletion: true}))
+      fake_store.write.rejects(new Error('failed'))
+      return assert.rejects(() => handler.send(req, context), {message: 'failed'})
+    })
+
+    it('should not write to a finished upload', async () => {
+      fake_store.getUpload.resolves(new Upload(upload))
+      const res = await handler.send(req, context)
+      assert.equal(res.headers.get('Upload-Offset'), '4')
+      assert.equal(fake_store.write.callCount, 0)
+    })
+  })
+
   describe('expiration', () => {
     const creation_date = new Date(Date.now() - 120_000).toISOString()
 
@@ -105,6 +142,15 @@ describe('HeadHandler', () => {
       const res = await handler.send(req, context)
       assert.equal(res.status, 200)
       assert.equal(res.headers.get('Upload-Offset'), '4')
+    })
+
+    it('should 410 uploads that need completion after expiration', async () => {
+      fake_store.write.reset()
+      fake_store.getUpload.resolves(
+        new Upload({id: '1234', offset: 4, size: 4, creation_date, needsCompletion: true})
+      )
+      await assert.rejects(() => handler.send(req, context), {status_code: 410})
+      assert.equal(fake_store.write.callCount, 0)
     })
 
     for (const size of [4, undefined]) {

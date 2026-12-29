@@ -66,6 +66,24 @@ describe('PatchHandler', () => {
     assert.equal(upload.size, size)
   })
 
+  it('should not pass needsCompletion to the hook once the upload is finished', async () => {
+    const spy = sinon.stub()
+    const handler = new PatchHandler(store, {
+      path,
+      onUploadFinish: spy,
+      locker: new MemoryLocker(),
+    })
+    req.headers.set('upload-offset', '4')
+    req.headers.set('content-type', 'application/offset+octet-stream')
+    store.getUpload.resolves(
+      new Upload({id: '1234', offset: 4, size: 4, needsCompletion: true})
+    )
+    store.write.resolves(4)
+
+    await handler.send(req, context)
+    assert.equal(spy.args[0][1].needsCompletion, false)
+  })
+
   describe('send()', () => {
     it('should 404 urls without a path', () => {
       req = new Request(`https://example.com${path}/`, {

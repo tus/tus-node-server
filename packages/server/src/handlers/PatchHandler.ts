@@ -109,6 +109,8 @@ export class PatchHandler extends BaseHandler {
       }
 
       upload.offset = newOffset
+      // An empty write at the end finished it. The hooks and events get this upload.
+      upload.needsCompletion &&= false
 
       //Recommended response defaults
       const responseData = {

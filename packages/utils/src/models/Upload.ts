@@ -9,6 +9,11 @@ type TUpload = {
     bucket?: string
   }
   creation_date?: string
+  /**
+   * Set by `DataStore.getUpload` if all bytes are stored, but the upload was not finished,
+   * for example because that failed. An empty `write` at the end must then finish it.
+   */
+  needsCompletion?: boolean
 }
 
 export class Upload {
@@ -18,6 +23,7 @@ export class Upload {
   offset: TUpload['offset']
   creation_date: TUpload['creation_date']
   storage: TUpload['storage']
+  needsCompletion?: TUpload['needsCompletion']
 
   constructor(upload: TUpload) {
     if (!upload.id) {
@@ -29,6 +35,7 @@ export class Upload {
     this.offset = upload.offset
     this.metadata = upload.metadata
     this.storage = upload.storage
+    this.needsCompletion = upload.needsCompletion
 
     this.creation_date = upload.creation_date ?? new Date().toISOString()
   }
