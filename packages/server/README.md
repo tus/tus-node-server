@@ -195,8 +195,14 @@ idempotent. A `PATCH` request without data at the end of a finished upload runs 
 for example when a client did not get the last response. This is also the only way to run it
 again after it failed, until the upload expires. Do not rely on clients for that: many send
 a `HEAD` request first, see that all data was received, and consider the upload done.
-With `@tus/s3-store`, that `HEAD` request also finishes the upload if S3 failed to do so before,
-without running this function.
+If your app must not miss an upload, also check for finished uploads in another way.
+
+With `@tus/s3-store`, that `HEAD` request also finishes the upload if S3 failed to do so before.
+It then runs this function, so `req` can be a `HEAD` request. The `status_code` and `headers` you
+return are used, but not the `body`, because responses to `HEAD` requests have none, and not
+headers that the server has set itself. If this function fails then, the `HEAD` request fails
+too, but the next one does not run it again. `tus-js-client` may then send the whole file again
+as a new upload with another ID.
 
 #### `options.onIncomingRequest`
 

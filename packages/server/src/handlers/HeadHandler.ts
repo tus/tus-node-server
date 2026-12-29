@@ -2,7 +2,7 @@ import {Readable} from 'node:stream'
 
 import {BaseHandler} from './BaseHandler.js'
 
-import {ERRORS, Metadata, type Upload, type CancellationContext} from '@tus/utils'
+import {ERRORS, EVENTS, Metadata, type Upload, type CancellationContext} from '@tus/utils'
 
 export class HeadHandler extends BaseHandler {
   async send(req: Request, context: CancellationContext, headers = new Headers()) {
@@ -23,6 +23,7 @@ export class HeadHandler extends BaseHandler {
     const lock = await this.acquireLock(req, id, context)
 
     let file: Upload
+    let isFinal = false
     try {
       file = await this.store.getUpload(id)
 
@@ -46,12 +47,14 @@ export class HeadHandler extends BaseHandler {
       // So finish the upload first, and fail if that fails.
       if (file.needsCompletion) {
         file.offset = await this.store.write(Readable.from([]), id, file.offset)
+        file.needsCompletion = false
+        isFinal = file.offset === file.size
       }
     } finally {
       await lock.unlock()
     }
 
-    const res = new Response('', {status: 200, headers})
+    let res = this.write(200, headers, '')
 
     // The Server MUST always include the Upload-Offset header in
     // the response for a HEAD request, even if the offset is 0
@@ -72,6 +75,18 @@ export class HeadHandler extends BaseHandler {
       // requests MUST include the Upload-Metadata header and its value
       // as specified by the Client during the creation.
       res.headers.set('Upload-Metadata', Metadata.stringify(file.metadata) as string)
+    }
+
+    if (isFinal) {
+      // Clients send no PATCH after this, so tell the app about the upload here. The headers
+      // above are set already, so that the hook can not change what they say.
+      const hookResponse = (await this.options.onUploadFinish?.(req, file)) || {}
+      for (const [name, value] of Object.entries(hookResponse.headers ?? {})) {
+        if (!res.headers.has(name)) res.headers.set(name, String(value))
+      }
+      // Responses to HEAD requests have no body, so the one of the hook is not used.
+      res = this.write(hookResponse.status_code || 200, res.headers, '')
+      this.emit(EVENTS.POST_FINISH, req, res, file)
     }
 
     return res
