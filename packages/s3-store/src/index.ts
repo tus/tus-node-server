@@ -115,6 +115,16 @@ function isS3Error(error: unknown, codes: Set<string>): boolean {
   )
 }
 
+/**
+ * The ETag that S3 gives to an object with these parts. Some S3-compatible services do this
+ * in another way, so a different ETag does not prove that the object has other parts.
+ */
+function multipartETag(parts: Array<AWS.Part>): string {
+  const hash = crypto.createHash('md5')
+  for (const {ETag = ''} of parts) hash.update(ETag.replaceAll('"', ''), 'hex')
+  return `"${hash.digest('hex')}-${parts.length}"`
+}
+
 function isS3NotFoundError(error: unknown, codes = S3_NOT_FOUND_ERROR_CODES): boolean {
   return isS3Error(error, codes)
 }
@@ -647,20 +657,29 @@ export class S3Store extends DataStore {
       })
     }
 
-    const response = await this.client.completeMultipartUpload({
-      Bucket: this.bucket,
-      Key: metadata.file.id,
-      UploadId: metadata['upload-id'],
-      MultipartUpload: {
-        Parts: parts.map((part) => {
-          return {
-            ETag: part.ETag,
-            PartNumber: part.PartNumber,
-          }
-        }),
-      },
-    })
-    return response.Location
+    const response = await this.client
+      .completeMultipartUpload({
+        Bucket: this.bucket,
+        Key: metadata.file.id,
+        UploadId: metadata['upload-id'],
+        MultipartUpload: {
+          Parts: parts.map((part) => {
+            return {
+              ETag: part.ETag,
+              PartNumber: part.PartNumber,
+            }
+          }),
+        },
+      })
+      .catch(async (error) => {
+        // Maybe S3 completed the upload, but the answer was lost and the SDK tried again.
+        if (!isS3NotFoundError(error, S3_MISSING_UPLOAD_ERROR_CODES)) throw error
+        // The object can also be from another request, so it must have these parts.
+        const object = await this.headObject(metadata.file.id)
+        if (!object || object.ETag !== multipartETag(parts)) throw error
+        log(`[${metadata.file.id}] was already completed`)
+      })
+    return response?.Location
   }
 
   /**
@@ -954,12 +973,14 @@ export class S3Store extends DataStore {
       })
     }
 
-    const incompletePartSize = await this.getIncompletePartSize(id, offset)
+    offset += (await this.getIncompletePartSize(id, offset)) ?? 0
 
     return new Upload({
       ...metadata.file,
-      offset: offset + (incompletePartSize ?? 0),
+      offset,
       size: metadata.file.size,
+      // The multipart upload still exists, so there is no object yet.
+      needsCompletion: offset === metadata.file.size,
       storage: metadata.file.storage,
     })
   }

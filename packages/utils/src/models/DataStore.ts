@@ -44,6 +44,10 @@ export class DataStore extends EventEmitter {
    * Called in HEAD requests. This method should return the bytes
    * writen to the DataStore, for the client to know where to resume
    * the upload.
+   *
+   * GET, PATCH and DELETE requests call it too, and GET does so without a lock, so it should
+   * only read. If all bytes are stored but the upload still has to be finished, set
+   * `needsCompletion`: HEAD requests then call `write` with an empty stream at that offset.
    */
   async getUpload(id: string): Promise<Upload> {
     return new Upload({
