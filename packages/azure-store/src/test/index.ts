@@ -4,7 +4,7 @@ import path from 'node:path'
 import {PassThrough, Readable} from 'node:stream'
 import {ContainerClient} from '@azure/storage-blob'
 import {AzureStore} from '@tus/azure-store'
-import {Metadata, Upload} from '@tus/utils'
+import {ERRORS, Metadata, Upload} from '@tus/utils'
 import * as shared from '../../../utils/dist/test/stores.js'
 
 const fixturesPath = path.resolve('../', '../', 'test', 'fixtures')
@@ -65,6 +65,27 @@ describe('AzureStore persisted metadata', () => {
 
     assert.deepStrictEqual(upload.metadata, metadata)
   })
+
+  for (const [name, result, error] of [
+    ['a missing blob', {errorCode: 'BlobNotFound'}, ERRORS.FILE_NOT_FOUND],
+    ['a missing container', {errorCode: 'ContainerNotFound'}, ERRORS.UNKNOWN_ERROR],
+    ['another error', undefined, ERRORS.UNKNOWN_ERROR],
+    ['a blob that tus did not create', {metadata: {}}, ERRORS.FILE_NOT_FOUND],
+  ] as const) {
+    it(`reports ${name}`, async () => {
+      const client = {
+        containerName: 'container',
+        getAppendBlobClient: () => ({
+          getProperties: async () => {
+            if (result && 'metadata' in result) return result
+            throw Object.assign(new Error(name), {details: result})
+          },
+        }),
+      } as unknown as ContainerClient
+
+      await assert.rejects(new AzureStore({client}).getUpload('id'), error)
+    })
+  }
 })
 
 describe('AzureStore failed writes', () => {
