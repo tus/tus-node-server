@@ -1,5 +1,13 @@
 # @tus/server
 
+## 2.4.16
+
+### Patch Changes
+
+- c4f6880: Do not save a deferred length that equals the current offset when the same request sends more
+  data without a `Content-Length`. The request got 413, but the upload looked finished after
+  that, without the data that followed.
+
 ## 2.4.15
 
 ### Patch Changes

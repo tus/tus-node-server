@@ -14,7 +14,7 @@
     "@tus/file-store": "^2.1.4",
     "@tus/gcs-store": "^2.0.3",
     "@tus/s3-store": "^2.1.6",
-    "@tus/server": "^2.4.15"
+    "@tus/server": "^2.4.16"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.6",
