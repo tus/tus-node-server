@@ -71,6 +71,7 @@ export class PatchHandler extends BaseHandler {
         // The request MUST validate upload-length related headers
         const upload_length = req.headers.get('upload-length')
         let maxBodySize: number
+        let isBodyRead = false
         if (upload_length !== null) {
           const size = Number.parseInt(upload_length, 10)
           // Throw error if extension is not supported
@@ -97,13 +98,27 @@ export class PatchHandler extends BaseHandler {
             new Upload({id, offset, size}),
             maxFileSize
           )
+          if (size === upload.offset && req.body) {
+            // This length makes the upload look finished, so first make sure that no data
+            // follows. Without a Content-Length, only the body itself can tell.
+            await this.expectEmptyBody(req.body, context.signal)
+            isBodyRead = true
+          }
           await this.store.declareUploadLength(id, size)
           upload.size = size
         } else {
           maxBodySize = await this.calculateMaxBodySize(req, upload, maxFileSize)
         }
 
-        newOffset = await this.writeToStore(req.body, upload, maxBodySize, context)
+        newOffset = await this.writeToStore(
+          isBodyRead ? null : req.body,
+          upload,
+          maxBodySize,
+          // The upload has its length now. If the request was stopped after its end, still finish it.
+          isBodyRead && context.signal.aborted
+            ? {...context, signal: new AbortController().signal}
+            : context
+        )
       } finally {
         await lock.unlock()
       }
@@ -171,5 +186,32 @@ export class PatchHandler extends BaseHandler {
       }
       throw e
     }
+  }
+
+  /**
+   * Read the body to its end and reject if it has data, or if the request stops before that.
+   */
+  private async expectEmptyBody(body: ReadableStream, signal: AbortSignal) {
+    const reader = body.getReader()
+    // This rejects a pending read.
+    const stop = () => reader.releaseLock()
+    signal.addEventListener('abort', stop, {once: true})
+
+    let hasData = false
+    try {
+      signal.throwIfAborted()
+      while (!hasData) {
+        const {done, value} = await reader.read()
+        if (done) return
+        // Some runtimes and frameworks also send text, which has no byteLength.
+        hasData = value.length !== 0
+      }
+    } catch {
+      throw ERRORS.ABORTED
+    } finally {
+      signal.removeEventListener('abort', stop)
+      reader.releaseLock()
+    }
+    throw ERRORS.ERR_SIZE_EXCEEDED
   }
 }
