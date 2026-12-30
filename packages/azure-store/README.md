@@ -91,8 +91,9 @@ connection details, and the Azure SDK pipeline yourself.
 #### `options.cache`
 
 Deprecated and not used anymore. The store always asks Azure for the current state of an
-upload, so several servers can use the same container without a shared cache. A client with
-a SAS token needs the read permission for this.
+upload, so several servers can use the same container without a shared cache. They still
+need a shared [`locker`][], so that only one request at a time changes an upload. A client
+with a SAS token needs the read permission.
 
 ## Extensions
 
@@ -135,3 +136,4 @@ See
 [concatenation]: https://tus.io/protocols/resumable-upload.html#concatenation
 [`cleanUpExpiredUploads`]: https://github.com/tus/tus-node-server/tree/main/packages/server#cleanupexpireduploads
 [`ContainerClient`]: https://learn.microsoft.com/javascript/api/@azure/storage-blob/containerclient
+[`locker`]: https://github.com/tus/tus-node-server/tree/main/packages/server#optionslocker
