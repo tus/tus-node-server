@@ -74,6 +74,7 @@ describe('AzureStore failed writes', () => {
     after?: () => void
     metadata?: () => unknown
     saved?: () => void
+    properties?: () => void
   }
   const createStore = async (fail: Fail = {}, deferred = false) => {
     const blob = {data: '', metadata: {}}
@@ -97,11 +98,14 @@ describe('AzureStore failed writes', () => {
           version++
           fail.saved?.()
         },
-        getProperties: async () => ({
-          metadata: blob.metadata,
-          contentLength: blob.data.length,
-          etag: `${version}`,
-        }),
+        getProperties: async () => {
+          fail.properties?.()
+          return {
+            metadata: blob.metadata,
+            contentLength: blob.data.length,
+            etag: `${version}`,
+          }
+        },
         downloadToBuffer: async (offset: number, count: number) =>
           Buffer.from(blob.data.slice(offset, offset + count)),
         appendBlock: async (
@@ -236,6 +240,16 @@ describe('AzureStore failed writes', () => {
     const write = store.write(Readable.from([Buffer.from('56')]), 'failed-write', 5)
     await assert.rejects(write, {status_code: 413})
     assert.equal(blob.data, '01234')
+  })
+
+  it('finishes with an empty write although Azure is not available', async () => {
+    const steps: Fail = {}
+    const {store, blob} = await createStore(steps, true)
+    blob.data = '01234'
+    await store.declareUploadLength('failed-write', 5)
+    steps.properties = fail
+
+    assert.equal(await store.write(Readable.from([]), 'failed-write', 5), 5)
   })
 
   it('has no metadata if the client sent none', async () => {

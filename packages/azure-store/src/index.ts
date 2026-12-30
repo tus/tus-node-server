@@ -199,17 +199,8 @@ export class AzureStore extends DataStore {
   ): Promise<number> {
     log(`started writing the file offset [${offset}]`)
 
-    const appendBlobClient = this.containerClient.getAppendBlobClient(id)
-    let {upload, etag} = await this.getMetadata(appendBlobClient)
-
-    // The server compares the offsets, too, but the upload can have changed since then.
-    if (offset !== upload.offset) {
-      throw ERRORS.INVALID_OFFSET
-    }
-
     const bufs: Buffer[] = []
     try {
-      // This also throws if the stream failed before, while the metadata was loaded.
       for await (const chunk of stream) {
         bufs.push(chunk)
       }
@@ -219,29 +210,38 @@ export class AzureStore extends DataStore {
     }
 
     const buf = Buffer.concat(bufs)
+    // Nothing to store. A failing request to Azure must not keep the upload from being finished.
+    if (buf.length === 0) return offset
+
+    const appendBlobClient = this.containerClient.getAppendBlobClient(id)
+    let {upload, etag} = await this.getMetadata(appendBlobClient)
+
+    // The server compares the offsets, too, but the upload can have changed since then.
+    if (offset !== upload.offset) {
+      throw ERRORS.INVALID_OFFSET
+    }
+
     const newOffset = offset + buf.length
     // Another request can have declared the length after the server checked the size.
     if (upload.size !== undefined && newOffset > upload.size) {
       throw ERRORS.ERR_SIZE_EXCEEDED
     }
-    if (buf.length > 0) {
-      try {
-        // Without the position, a retry could append the same data twice. The ETag also
-        // changes if another request declares the length, which this one would overwrite.
-        ;({etag} = await appendBlobClient.appendBlock(buf, buf.length, {
-          conditions: {appendPosition: offset, ifMatch: etag},
-        }))
-      } catch (error) {
-        log('Error while appending the data.', error)
-        // The response can be lost although the data was stored. The blob is up to date then.
-        if (await this.endsWith(appendBlobClient, buf, offset)) {
-          return newOffset
-        }
-        // 412: the blob does not end at the offset, or it changed in another way.
-        throw (error as {statusCode?: number}).statusCode === 412
-          ? ERRORS.INVALID_OFFSET
-          : error
+    try {
+      // Without the position, a retry could append the same data twice. The ETag also
+      // changes if another request declares the length, which this one would overwrite.
+      ;({etag} = await appendBlobClient.appendBlock(buf, buf.length, {
+        conditions: {appendPosition: offset, ifMatch: etag},
+      }))
+    } catch (error) {
+      log('Error while appending the data.', error)
+      // The response can be lost although the data was stored. The blob is up to date then.
+      if (await this.endsWith(appendBlobClient, buf, offset)) {
+        return newOffset
       }
+      // 412: the blob does not end at the offset, or it changed in another way.
+      throw (error as {statusCode?: number}).statusCode === 412
+        ? ERRORS.INVALID_OFFSET
+        : error
     }
 
     upload.offset = newOffset
