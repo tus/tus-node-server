@@ -10,7 +10,6 @@ import {
   DataStore,
   ERRORS,
   type KvStore,
-  MemoryKvStore,
   Metadata,
   TUS_RESUMABLE,
   Upload,
@@ -19,6 +18,7 @@ import debug from 'debug'
 
 type Options =
   | {
+      /** @deprecated Not used anymore. The store always asks Azure for the current state. */
       cache?: KvStore<Upload>
       client: ContainerClient
       account?: never
@@ -26,6 +26,7 @@ type Options =
       containerName?: never
     }
   | {
+      /** @deprecated Not used anymore. The store always asks Azure for the current state. */
       cache?: KvStore<Upload>
       client?: never
       account: string
@@ -44,13 +45,11 @@ const log = debug('tus-node-server:stores:azurestore')
  * @author Bharath Battaje <bharathraob@gmail.com>
  */
 export class AzureStore extends DataStore {
-  private cache: KvStore<Upload>
   private containerClient: ContainerClient
   private containerName: string
 
   constructor(options: Options) {
     super()
-    this.cache = options.cache ?? new MemoryKvStore<Upload>()
     this.extensions = ['creation', 'creation-defer-length']
 
     if (options.client) {
@@ -82,13 +81,14 @@ export class AzureStore extends DataStore {
   }
 
   /**
-   * Saves upload metadata to blob metada. Also upload metadata
-   * gets saved in local cache as well to avoid calling azure server everytime.
+   * Saves upload metadata to blob metadata. With an ETag, only if the blob did not change since.
    */
-  private async saveMetadata(appendBlobClient: AppendBlobClient, upload: Upload) {
+  private async saveMetadata(
+    appendBlobClient: AppendBlobClient,
+    upload: Upload,
+    ifMatch?: string
+  ) {
     log(`[${upload.id}] saving metadata`)
-
-    await this.cache.set(appendBlobClient.url, upload)
 
     await appendBlobClient.setMetadata(
       {
@@ -99,7 +99,7 @@ export class AzureStore extends DataStore {
           metadata: Metadata.stringify(upload.metadata ?? {}),
         }),
       },
-      {}
+      {conditions: {ifMatch}}
     )
 
     log(`[${upload.id}] metadata saved`)
@@ -107,16 +107,9 @@ export class AzureStore extends DataStore {
 
   /**
    * Retrieves upload metadata previously saved.
-   * It tries to get from local cache, else get from the blob metadata.
+   * This is not cached, because another request or server can change the upload at any time.
    */
-  private async getMetadata(appendBlobClient: AppendBlobClient): Promise<Upload> {
-    const cached = await this.cache.get(appendBlobClient.url)
-
-    if (cached) {
-      log(`[${cached.id}] metadata returned from cache`)
-      return cached
-    }
-
+  private async getMetadata(appendBlobClient: AppendBlobClient) {
     let propertyData: BlobGetPropertiesResponse
     try {
       propertyData = await appendBlobClient.getProperties()
@@ -135,14 +128,12 @@ export class AzureStore extends DataStore {
       ...storedUpload,
       // The stored offset is outdated if the metadata could not be saved after an append.
       offset: propertyData.contentLength ?? storedUpload.offset,
-      metadata: storedUpload.metadata ? Metadata.parse(storedUpload.metadata) : {},
+      metadata: storedUpload.metadata ? Metadata.parse(storedUpload.metadata) : undefined,
     })
-
-    await this.cache.set(appendBlobClient.url, upload)
 
     log('metadata returned from blob get properties')
 
-    return upload
+    return {upload, etag: propertyData.etag}
   }
 
   /**
@@ -184,11 +175,7 @@ export class AzureStore extends DataStore {
    */
   public async getUpload(id: string): Promise<Upload> {
     const appendBlobClient = this.containerClient.getAppendBlobClient(id)
-    const upload = await this.getMetadata(appendBlobClient)
-
-    if (!upload) {
-      throw ERRORS.FILE_NOT_FOUND
-    }
+    const {upload} = await this.getMetadata(appendBlobClient)
 
     return new Upload({
       id: id,
@@ -212,17 +199,8 @@ export class AzureStore extends DataStore {
   ): Promise<number> {
     log(`started writing the file offset [${offset}]`)
 
-    const appendBlobClient = this.containerClient.getAppendBlobClient(id)
-    const upload = await this.getMetadata(appendBlobClient)
-
-    // The server compares the offsets, too, but the upload can have changed since then.
-    if (offset !== upload.offset) {
-      throw ERRORS.INVALID_OFFSET
-    }
-
     const bufs: Buffer[] = []
     try {
-      // This also throws if the stream failed before, while the metadata was loaded.
       for await (const chunk of stream) {
         bufs.push(chunk)
       }
@@ -232,40 +210,51 @@ export class AzureStore extends DataStore {
     }
 
     const buf = Buffer.concat(bufs)
+    // Nothing to store. A failing request to Azure must not keep the upload from being finished.
+    if (buf.length === 0) return offset
+
+    const appendBlobClient = this.containerClient.getAppendBlobClient(id)
+    let {upload, etag} = await this.getMetadata(appendBlobClient)
+
+    // The server compares the offsets, too, but the upload can have changed since then.
+    if (offset !== upload.offset) {
+      throw ERRORS.INVALID_OFFSET
+    }
+
     const newOffset = offset + buf.length
-    if (buf.length > 0) {
-      try {
-        // Without the condition, a retry could append the same data twice.
-        await appendBlobClient.appendBlock(buf, buf.length, {
-          conditions: {appendPosition: offset},
-        })
-      } catch (error) {
-        log('Error while appending the data.', error)
-        await this.clearCache(appendBlobClient)
-        // The response can be lost although the data was stored. The blob is up to date then.
-        if (await this.endsWith(appendBlobClient, buf, offset)) {
-          return newOffset
-        }
-        // 412: the blob does not end at the offset.
-        throw (error as {statusCode?: number}).statusCode === 412
-          ? ERRORS.INVALID_OFFSET
-          : error
+    // Another request can have declared the length after the server checked the size.
+    if (upload.size !== undefined && newOffset > upload.size) {
+      throw ERRORS.ERR_SIZE_EXCEEDED
+    }
+    try {
+      // Without the position, a retry could append the same data twice. The ETag also
+      // changes if another request declares the length, which this one would overwrite.
+      ;({etag} = await appendBlobClient.appendBlock(buf, buf.length, {
+        conditions: {appendPosition: offset, ifMatch: etag},
+      }))
+    } catch (error) {
+      log('Error while appending the data.', error)
+      // The response can be lost although the data was stored. The blob is up to date then.
+      if (await this.endsWith(appendBlobClient, buf, offset)) {
+        return newOffset
       }
+      // 412: the blob does not end at the offset, or it changed in another way.
+      throw (error as {statusCode?: number}).statusCode === 412
+        ? ERRORS.INVALID_OFFSET
+        : error
     }
 
     upload.offset = newOffset
     log(`saved offset is [${newOffset}]`)
 
     try {
-      await this.saveMetadata(appendBlobClient, upload)
+      await this.saveMetadata(appendBlobClient, upload, etag)
     } catch (error) {
       // The data is stored, and getMetadata uses the length of the blob as the offset.
       log('Error while saving the metadata.', error)
-      await this.clearCache(appendBlobClient)
     }
 
     if (newOffset === upload.size) {
-      await this.clearCache(appendBlobClient)
       log(`file upload completed successfully [${id}]`)
     }
 
@@ -289,24 +278,28 @@ export class AzureStore extends DataStore {
     }
   }
 
-  private async clearCache(appendBlobClient: AppendBlobClient) {
-    try {
-      await this.cache.delete(appendBlobClient.url)
-    } catch (error) {
-      log('Error while clearing the cache.', error)
-    }
-  }
-
   public async declareUploadLength(id: string, upload_length: number) {
     const appendBlobClient = this.containerClient.getAppendBlobClient(id)
-    const upload = await this.getMetadata(appendBlobClient)
+    const {upload, etag} = await this.getMetadata(appendBlobClient)
 
-    if (!upload) {
-      throw ERRORS.FILE_NOT_FOUND
+    // The server checks this, too, but the upload can have changed since then.
+    if (upload.size !== undefined || upload_length < upload.offset) {
+      throw ERRORS.INVALID_LENGTH
     }
 
     upload.size = upload_length
 
-    await this.saveMetadata(appendBlobClient, upload)
+    try {
+      await this.saveMetadata(appendBlobClient, upload, etag)
+    } catch (error) {
+      log('Error while saving the length.', error)
+      // The response can be lost although the length was saved.
+      const {upload: current} = await this.getMetadata(appendBlobClient)
+      if (current.size === upload_length && current.offset === upload.offset) return
+      // 412: another request changed the blob.
+      throw (error as {statusCode?: number}).statusCode === 412
+        ? ERRORS.INVALID_OFFSET
+        : error
+    }
   }
 }

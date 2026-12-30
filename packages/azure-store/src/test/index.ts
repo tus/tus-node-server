@@ -4,7 +4,7 @@ import path from 'node:path'
 import {PassThrough, Readable} from 'node:stream'
 import {ContainerClient} from '@azure/storage-blob'
 import {AzureStore} from '@tus/azure-store'
-import {type KvStore, Metadata, Upload} from '@tus/utils'
+import {Metadata, Upload} from '@tus/utils'
 import * as shared from '../../../utils/dist/test/stores.js'
 
 const fixturesPath = path.resolve('../', '../', 'test', 'fixtures')
@@ -69,40 +69,63 @@ describe('AzureStore persisted metadata', () => {
 
 describe('AzureStore failed writes', () => {
   // An append blob in memory. `fail` is called before or after the data is stored.
-  type Fail = {before?: () => void; after?: () => void; metadata?: () => void}
-  const createStore = async (fail: Fail = {}, cache?: KvStore<Upload>) => {
+  type Fail = {
+    before?: () => unknown
+    after?: () => void
+    metadata?: () => unknown
+    saved?: () => void
+    properties?: () => void
+  }
+  const createStore = async (fail: Fail = {}, deferred = false) => {
     const blob = {data: '', metadata: {}}
+    // Every change of the data or the metadata changes the ETag.
+    let version = 1
+    const check = (matches: boolean) => {
+      if (!matches) throw Object.assign(new Error('condition'), {statusCode: 412})
+    }
     const client = {
       containerName: 'container',
       getAppendBlobClient: () => ({
         url: 'https://example.com/container/failed-write',
         createIfNotExists: async () => {},
-        setMetadata: async (metadata: Record<string, string>) => {
-          if (blob.data) fail.metadata?.()
+        setMetadata: async (
+          metadata: Record<string, string>,
+          {conditions}: {conditions?: {ifMatch?: string}} = {}
+        ) => {
+          if (blob.data) await fail.metadata?.()
+          check(!conditions?.ifMatch || conditions.ifMatch === `${version}`)
           blob.metadata = metadata
+          version++
+          fail.saved?.()
         },
-        getProperties: async () => ({
-          metadata: blob.metadata,
-          contentLength: blob.data.length,
-        }),
+        getProperties: async () => {
+          fail.properties?.()
+          return {
+            metadata: blob.metadata,
+            contentLength: blob.data.length,
+            etag: `${version}`,
+          }
+        },
         downloadToBuffer: async (offset: number, count: number) =>
           Buffer.from(blob.data.slice(offset, offset + count)),
         appendBlock: async (
           body: Buffer,
           _length: number,
-          options: {conditions: {appendPosition: number}}
+          {conditions}: {conditions: {appendPosition: number; ifMatch?: string}}
         ) => {
-          fail.before?.()
-          if (options.conditions.appendPosition !== blob.data.length) {
-            throw Object.assign(new Error('wrong position'), {statusCode: 412})
-          }
+          await fail.before?.()
+          check(conditions.appendPosition === blob.data.length)
+          check(!conditions.ifMatch || conditions.ifMatch === `${version}`)
           blob.data += body
+          version++
           fail.after?.()
+          return {etag: `${version}`}
         },
       }),
     } as unknown as ContainerClient
-    const store = new AzureStore({client, cache})
-    await store.create(new Upload({id: 'failed-write', offset: 0, size: 10}))
+    const store = new AzureStore({client})
+    const size = deferred ? undefined : 10
+    await store.create(new Upload({id: 'failed-write', offset: 0, size}))
     return {store, blob}
   }
   const fail = () => {
@@ -158,27 +181,91 @@ describe('AzureStore failed writes', () => {
     assert.equal((await store.getUpload('failed-write')).offset, 7)
   })
 
-  it('reports the right offset when the cache can not be updated', async () => {
-    const values = new Map<string, string>()
-    let works = true
-    const cache = {
-      get: async (key: string) =>
-        values.has(key) && JSON.parse(values.get(key) as string),
-      set: async (key: string, value: Upload) => {
-        if (!works) fail()
-        values.set(key, JSON.stringify(value))
-      },
-      delete: async (key: string) => {
-        values.delete(key)
-      },
-    } as KvStore<Upload>
-    const {store} = await createStore({}, cache)
-    works = false
-    const stream = Readable.from([Buffer.from('01234')])
+  it('does not report a declared length that is not saved', async () => {
+    const {store, blob} = await createStore({metadata: fail}, true)
+    blob.data = '0123456789'
 
-    assert.equal(await store.write(stream, 'failed-write', 0), 5)
-    works = true
-    assert.equal((await store.getUpload('failed-write')).offset, 5)
+    await assert.rejects(store.declareUploadLength('failed-write', 10), /not available/)
+    assert.equal((await store.getUpload('failed-write')).size, undefined)
+  })
+
+  for (const step of ['before', 'metadata'] as const) {
+    it(`keeps a length that is declared during a write (${step})`, async () => {
+      let isDeclared = false
+      const declare = async () => {
+        if (isDeclared) return
+        isDeclared = true
+        await store.declareUploadLength('failed-write', 10)
+      }
+      const {store} = await createStore({[step]: declare}, true)
+      const write = store.write(Readable.from([Buffer.from('01234')]), 'failed-write', 0)
+
+      if (step === 'before') await assert.rejects(write, {status_code: 409})
+      else assert.equal(await write, 5)
+      assert.equal((await store.getUpload('failed-write')).size, 10)
+    })
+  }
+
+  it('does not declare a length if another write is faster', async () => {
+    const steps: Fail = {}
+    const {store, blob} = await createStore(steps, true)
+    await store.write(Readable.from([Buffer.from('01234')]), 'failed-write', 0)
+    let isWritten = false
+    steps.metadata = async () => {
+      if (isWritten) return
+      isWritten = true
+      await store.write(Readable.from([Buffer.from('56')]), 'failed-write', 5)
+    }
+
+    await assert.rejects(store.declareUploadLength('failed-write', 5), {status_code: 409})
+    assert.equal(blob.data, '0123456')
+    assert.equal((await store.getUpload('failed-write')).size, undefined)
+  })
+
+  it('accepts a declared length if only the response is lost', async () => {
+    const steps: Fail = {}
+    const {store, blob} = await createStore(steps, true)
+    blob.data = '01234'
+    steps.saved = fail
+
+    await store.declareUploadLength('failed-write', 10)
+    assert.equal((await store.getUpload('failed-write')).size, 10)
+  })
+
+  it('does not store more than a length that was just declared', async () => {
+    const {store, blob} = await createStore({}, true)
+    await store.write(Readable.from([Buffer.from('01234')]), 'failed-write', 0)
+    await store.declareUploadLength('failed-write', 5)
+
+    const write = store.write(Readable.from([Buffer.from('56')]), 'failed-write', 5)
+    await assert.rejects(write, {status_code: 413})
+    assert.equal(blob.data, '01234')
+  })
+
+  it('finishes with an empty write although Azure is not available', async () => {
+    const steps: Fail = {}
+    const {store, blob} = await createStore(steps, true)
+    blob.data = '01234'
+    await store.declareUploadLength('failed-write', 5)
+    steps.properties = fail
+
+    assert.equal(await store.write(Readable.from([]), 'failed-write', 5), 5)
+  })
+
+  it('has no metadata if the client sent none', async () => {
+    const {store} = await createStore()
+    assert.equal((await store.getUpload('failed-write')).metadata, undefined)
+  })
+
+  it('reports the offset after another server continued the upload', async () => {
+    const {store} = await createStore()
+    const other = new AzureStore({
+      client: (store as unknown as {containerClient: ContainerClient}).containerClient,
+    })
+    await store.write(Readable.from([Buffer.from('01234')]), 'failed-write', 0)
+    await other.write(Readable.from([Buffer.from('56')]), 'failed-write', 5)
+
+    assert.equal((await store.getUpload('failed-write')).offset, 7)
   })
 
   it('finishes when only the metadata can not be saved', async () => {
