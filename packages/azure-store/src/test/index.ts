@@ -69,35 +69,47 @@ describe('AzureStore persisted metadata', () => {
 
 describe('AzureStore failed writes', () => {
   // An append blob in memory. `fail` is called before or after the data is stored.
-  type Fail = {before?: () => void; after?: () => void; metadata?: () => void}
+  type Fail = {before?: () => unknown; after?: () => void; metadata?: () => unknown}
   const createStore = async (fail: Fail = {}, deferred = false) => {
     const blob = {data: '', metadata: {}}
+    // Every change of the data or the metadata changes the ETag.
+    let version = 1
+    const check = (matches: boolean) => {
+      if (!matches) throw Object.assign(new Error('condition'), {statusCode: 412})
+    }
     const client = {
       containerName: 'container',
       getAppendBlobClient: () => ({
         url: 'https://example.com/container/failed-write',
         createIfNotExists: async () => {},
-        setMetadata: async (metadata: Record<string, string>) => {
-          if (blob.data) fail.metadata?.()
+        setMetadata: async (
+          metadata: Record<string, string>,
+          {conditions}: {conditions?: {ifMatch?: string}} = {}
+        ) => {
+          if (blob.data) await fail.metadata?.()
+          check(!conditions?.ifMatch || conditions.ifMatch === `${version}`)
           blob.metadata = metadata
+          version++
         },
         getProperties: async () => ({
           metadata: blob.metadata,
           contentLength: blob.data.length,
+          etag: `${version}`,
         }),
         downloadToBuffer: async (offset: number, count: number) =>
           Buffer.from(blob.data.slice(offset, offset + count)),
         appendBlock: async (
           body: Buffer,
           _length: number,
-          options: {conditions: {appendPosition: number}}
+          {conditions}: {conditions: {appendPosition: number; ifMatch?: string}}
         ) => {
-          fail.before?.()
-          if (options.conditions.appendPosition !== blob.data.length) {
-            throw Object.assign(new Error('wrong position'), {statusCode: 412})
-          }
+          await fail.before?.()
+          check(conditions.appendPosition === blob.data.length)
+          check(!conditions.ifMatch || conditions.ifMatch === `${version}`)
           blob.data += body
+          version++
           fail.after?.()
+          return {etag: `${version}`}
         },
       }),
     } as unknown as ContainerClient
@@ -166,6 +178,23 @@ describe('AzureStore failed writes', () => {
     await assert.rejects(store.declareUploadLength('failed-write', 10), /not available/)
     assert.equal((await store.getUpload('failed-write')).size, undefined)
   })
+
+  for (const step of ['before', 'metadata'] as const) {
+    it(`keeps a length that is declared during a write (${step})`, async () => {
+      let isDeclared = false
+      const declare = async () => {
+        if (isDeclared) return
+        isDeclared = true
+        await store.declareUploadLength('failed-write', 10)
+      }
+      const {store} = await createStore({[step]: declare}, true)
+      const write = store.write(Readable.from([Buffer.from('01234')]), 'failed-write', 0)
+
+      if (step === 'before') await assert.rejects(write, {status_code: 409})
+      else assert.equal(await write, 5)
+      assert.equal((await store.getUpload('failed-write')).size, 10)
+    })
+  }
 
   it('reports the offset after another server continued the upload', async () => {
     const {store} = await createStore()

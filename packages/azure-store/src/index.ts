@@ -81,9 +81,13 @@ export class AzureStore extends DataStore {
   }
 
   /**
-   * Saves upload metadata to blob metadata.
+   * Saves upload metadata to blob metadata. With an ETag, only if the blob did not change since.
    */
-  private async saveMetadata(appendBlobClient: AppendBlobClient, upload: Upload) {
+  private async saveMetadata(
+    appendBlobClient: AppendBlobClient,
+    upload: Upload,
+    ifMatch?: string
+  ) {
     log(`[${upload.id}] saving metadata`)
 
     await appendBlobClient.setMetadata(
@@ -95,7 +99,7 @@ export class AzureStore extends DataStore {
           metadata: Metadata.stringify(upload.metadata ?? {}),
         }),
       },
-      {}
+      {conditions: {ifMatch}}
     )
 
     log(`[${upload.id}] metadata saved`)
@@ -105,7 +109,7 @@ export class AzureStore extends DataStore {
    * Retrieves upload metadata previously saved.
    * This is not cached, because another request or server can change the upload at any time.
    */
-  private async getMetadata(appendBlobClient: AppendBlobClient): Promise<Upload> {
+  private async getMetadata(appendBlobClient: AppendBlobClient) {
     let propertyData: BlobGetPropertiesResponse
     try {
       propertyData = await appendBlobClient.getProperties()
@@ -129,7 +133,7 @@ export class AzureStore extends DataStore {
 
     log('metadata returned from blob get properties')
 
-    return upload
+    return {upload, etag: propertyData.etag}
   }
 
   /**
@@ -171,11 +175,7 @@ export class AzureStore extends DataStore {
    */
   public async getUpload(id: string): Promise<Upload> {
     const appendBlobClient = this.containerClient.getAppendBlobClient(id)
-    const upload = await this.getMetadata(appendBlobClient)
-
-    if (!upload) {
-      throw ERRORS.FILE_NOT_FOUND
-    }
+    const {upload} = await this.getMetadata(appendBlobClient)
 
     return new Upload({
       id: id,
@@ -200,7 +200,7 @@ export class AzureStore extends DataStore {
     log(`started writing the file offset [${offset}]`)
 
     const appendBlobClient = this.containerClient.getAppendBlobClient(id)
-    const upload = await this.getMetadata(appendBlobClient)
+    let {upload, etag} = await this.getMetadata(appendBlobClient)
 
     // The server compares the offsets, too, but the upload can have changed since then.
     if (offset !== upload.offset) {
@@ -222,17 +222,18 @@ export class AzureStore extends DataStore {
     const newOffset = offset + buf.length
     if (buf.length > 0) {
       try {
-        // Without the condition, a retry could append the same data twice.
-        await appendBlobClient.appendBlock(buf, buf.length, {
-          conditions: {appendPosition: offset},
-        })
+        // Without the position, a retry could append the same data twice. The ETag also
+        // changes if another request declares the length, which this one would overwrite.
+        ;({etag} = await appendBlobClient.appendBlock(buf, buf.length, {
+          conditions: {appendPosition: offset, ifMatch: etag},
+        }))
       } catch (error) {
         log('Error while appending the data.', error)
         // The response can be lost although the data was stored. The blob is up to date then.
         if (await this.endsWith(appendBlobClient, buf, offset)) {
           return newOffset
         }
-        // 412: the blob does not end at the offset.
+        // 412: the blob does not end at the offset, or it changed in another way.
         throw (error as {statusCode?: number}).statusCode === 412
           ? ERRORS.INVALID_OFFSET
           : error
@@ -243,7 +244,7 @@ export class AzureStore extends DataStore {
     log(`saved offset is [${newOffset}]`)
 
     try {
-      await this.saveMetadata(appendBlobClient, upload)
+      await this.saveMetadata(appendBlobClient, upload, etag)
     } catch (error) {
       // The data is stored, and getMetadata uses the length of the blob as the offset.
       log('Error while saving the metadata.', error)
@@ -275,11 +276,7 @@ export class AzureStore extends DataStore {
 
   public async declareUploadLength(id: string, upload_length: number) {
     const appendBlobClient = this.containerClient.getAppendBlobClient(id)
-    const upload = await this.getMetadata(appendBlobClient)
-
-    if (!upload) {
-      throw ERRORS.FILE_NOT_FOUND
-    }
+    const {upload} = await this.getMetadata(appendBlobClient)
 
     upload.size = upload_length
 
