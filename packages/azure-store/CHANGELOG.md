@@ -1,5 +1,18 @@
 # @tus/azure-store
 
+## 2.0.4
+
+### Patch Changes
+
+- 338a82e: Do not remove the declared length of an upload if an earlier write saves its metadata late.
+  The upload was then complete, but never counted as finished. A length that is declared while
+  another request adds data can also not end up below the stored data anymore.
+- 338a82e: Always ask Azure for the current state of an upload instead of using a cache. If a declared
+  length could not be saved, the upload could look finished until the server restarted. With
+  several servers, an outdated offset could also stop an upload from being continued. The `cache`
+  option is not used anymore. Compared to a cached upload, `HEAD` needs one more call to Azure,
+  and `PATCH` normally up to three. If you use a SAS token, it needs the read permission.
+
 ## 2.0.3
 
 ### Patch Changes
