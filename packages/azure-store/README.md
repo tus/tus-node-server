@@ -91,7 +91,8 @@ connection details, and the Azure SDK pipeline yourself.
 #### `options.cache`
 
 Deprecated and not used anymore. The store always asks Azure for the current state of an
-upload, so several servers can use the same container without a shared cache.
+upload, so several servers can use the same container without a shared cache. A client with
+a SAS token needs the read permission for this.
 
 ## Extensions
 

@@ -128,7 +128,7 @@ export class AzureStore extends DataStore {
       ...storedUpload,
       // The stored offset is outdated if the metadata could not be saved after an append.
       offset: propertyData.contentLength ?? storedUpload.offset,
-      metadata: storedUpload.metadata ? Metadata.parse(storedUpload.metadata) : {},
+      metadata: storedUpload.metadata ? Metadata.parse(storedUpload.metadata) : undefined,
     })
 
     log('metadata returned from blob get properties')
@@ -220,6 +220,10 @@ export class AzureStore extends DataStore {
 
     const buf = Buffer.concat(bufs)
     const newOffset = offset + buf.length
+    // Another request can have declared the length after the server checked the size.
+    if (upload.size !== undefined && newOffset > upload.size) {
+      throw ERRORS.ERR_SIZE_EXCEEDED
+    }
     if (buf.length > 0) {
       try {
         // Without the position, a retry could append the same data twice. The ETag also
@@ -276,10 +280,26 @@ export class AzureStore extends DataStore {
 
   public async declareUploadLength(id: string, upload_length: number) {
     const appendBlobClient = this.containerClient.getAppendBlobClient(id)
-    const {upload} = await this.getMetadata(appendBlobClient)
+    const {upload, etag} = await this.getMetadata(appendBlobClient)
+
+    // The server checks this, too, but the upload can have changed since then.
+    if (upload.size !== undefined || upload_length < upload.offset) {
+      throw ERRORS.INVALID_LENGTH
+    }
 
     upload.size = upload_length
 
-    await this.saveMetadata(appendBlobClient, upload)
+    try {
+      await this.saveMetadata(appendBlobClient, upload, etag)
+    } catch (error) {
+      log('Error while saving the length.', error)
+      // The response can be lost although the length was saved.
+      const {upload: current} = await this.getMetadata(appendBlobClient)
+      if (current.size === upload_length && current.offset === upload.offset) return
+      // 412: another request changed the blob.
+      throw (error as {statusCode?: number}).statusCode === 412
+        ? ERRORS.INVALID_OFFSET
+        : error
+    }
   }
 }

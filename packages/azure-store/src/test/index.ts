@@ -69,7 +69,12 @@ describe('AzureStore persisted metadata', () => {
 
 describe('AzureStore failed writes', () => {
   // An append blob in memory. `fail` is called before or after the data is stored.
-  type Fail = {before?: () => unknown; after?: () => void; metadata?: () => unknown}
+  type Fail = {
+    before?: () => unknown
+    after?: () => void
+    metadata?: () => unknown
+    saved?: () => void
+  }
   const createStore = async (fail: Fail = {}, deferred = false) => {
     const blob = {data: '', metadata: {}}
     // Every change of the data or the metadata changes the ETag.
@@ -90,6 +95,7 @@ describe('AzureStore failed writes', () => {
           check(!conditions?.ifMatch || conditions.ifMatch === `${version}`)
           blob.metadata = metadata
           version++
+          fail.saved?.()
         },
         getProperties: async () => ({
           metadata: blob.metadata,
@@ -195,6 +201,47 @@ describe('AzureStore failed writes', () => {
       assert.equal((await store.getUpload('failed-write')).size, 10)
     })
   }
+
+  it('does not declare a length if another write is faster', async () => {
+    const steps: Fail = {}
+    const {store, blob} = await createStore(steps, true)
+    await store.write(Readable.from([Buffer.from('01234')]), 'failed-write', 0)
+    let isWritten = false
+    steps.metadata = async () => {
+      if (isWritten) return
+      isWritten = true
+      await store.write(Readable.from([Buffer.from('56')]), 'failed-write', 5)
+    }
+
+    await assert.rejects(store.declareUploadLength('failed-write', 5), {status_code: 409})
+    assert.equal(blob.data, '0123456')
+    assert.equal((await store.getUpload('failed-write')).size, undefined)
+  })
+
+  it('accepts a declared length if only the response is lost', async () => {
+    const steps: Fail = {}
+    const {store, blob} = await createStore(steps, true)
+    blob.data = '01234'
+    steps.saved = fail
+
+    await store.declareUploadLength('failed-write', 10)
+    assert.equal((await store.getUpload('failed-write')).size, 10)
+  })
+
+  it('does not store more than a length that was just declared', async () => {
+    const {store, blob} = await createStore({}, true)
+    await store.write(Readable.from([Buffer.from('01234')]), 'failed-write', 0)
+    await store.declareUploadLength('failed-write', 5)
+
+    const write = store.write(Readable.from([Buffer.from('56')]), 'failed-write', 5)
+    await assert.rejects(write, {status_code: 413})
+    assert.equal(blob.data, '01234')
+  })
+
+  it('has no metadata if the client sent none', async () => {
+    const {store} = await createStore()
+    assert.equal((await store.getUpload('failed-write')).metadata, undefined)
+  })
 
   it('reports the offset after another server continued the upload', async () => {
     const {store} = await createStore()
