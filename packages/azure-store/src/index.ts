@@ -115,10 +115,16 @@ export class AzureStore extends DataStore {
       propertyData = await appendBlobClient.getProperties()
     } catch (error) {
       log('Error while fetching the metadata.', error)
-      throw ERRORS.UNKNOWN_ERROR
+      // Clients give up an upload after a 404, so other errors, such as a missing container,
+      // must not look like a missing upload.
+      throw (error as {details?: {errorCode?: string}}).details?.errorCode ===
+        'BlobNotFound'
+        ? ERRORS.FILE_NOT_FOUND
+        : ERRORS.UNKNOWN_ERROR
     }
 
-    if (!propertyData.metadata) {
+    // A blob without this was not created by tus, or creating the upload has failed.
+    if (!propertyData.metadata?.upload) {
       throw ERRORS.FILE_NOT_FOUND
     }
     const storedUpload = JSON.parse(propertyData.metadata.upload) as StoredUpload
