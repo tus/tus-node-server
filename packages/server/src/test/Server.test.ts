@@ -6,6 +6,7 @@ import fs from 'node:fs/promises'
 import http from 'node:http'
 import type {AddressInfo} from 'node:net'
 import path from 'node:path'
+import {Readable} from 'node:stream'
 import {setTimeout as sleep} from 'node:timers/promises'
 import {FileStore} from '@tus/file-store'
 import {MemoryLocker, Server, type ServerOptions} from '@tus/server'
@@ -1499,6 +1500,50 @@ describe('Server', () => {
         assert.equal(await fs.readFile(path.join(directory, id), 'utf8'), '0123456789')
       })
     }
+
+    it('should not finish a deferred upload when data follows the declared length', async () => {
+      const onUploadFinish = sinon.stub().resolves()
+      const server = new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+        onUploadFinish,
+      })
+      const send = (method: string, url: string, headers = {}, chunks: string[] = []) =>
+        server.handleWeb(
+          new Request(url, {
+            method,
+            headers: {'Tus-Resumable': TUS_RESUMABLE, ...headers},
+            // A stream has no Content-Length.
+            body: chunks.length
+              ? Readable.toWeb(Readable.from(chunks.map((chunk) => Buffer.from(chunk))))
+              : undefined,
+            duplex: 'half',
+          } as RequestInit)
+        )
+      const patch = {'Content-Type': 'application/offset+octet-stream'}
+
+      const created = await send('POST', 'http://localhost/files', {
+        'Upload-Defer-Length': '1',
+      })
+      const url = created.headers.get('Location') as string
+      await send('PATCH', url, {...patch, 'Upload-Offset': '0'}, ['01234'])
+
+      const atEnd = {...patch, 'Upload-Offset': '5'}
+      const oversized = await send('PATCH', url, {...atEnd, 'Upload-Length': '5'}, ['AB'])
+      assert.equal(oversized.status, 413)
+      assert.equal(onUploadFinish.callCount, 0)
+
+      const head = await send('HEAD', url)
+      assert.equal(head.headers.get('Upload-Offset'), '5')
+      assert.equal(head.headers.get('Upload-Length'), null)
+      assert.equal(head.headers.get('Upload-Defer-Length'), '1')
+
+      const resumed = await send('PATCH', url, {...atEnd, 'Upload-Length': '7'}, ['AB'])
+      assert.equal(resumed.status, 204)
+      assert.equal(onUploadFinish.callCount, 1)
+      const id = url.split('/').pop() as string
+      assert.equal(await fs.readFile(path.join(directory, id), 'utf8'), '01234AB')
+    })
 
     it('should fire onResponseError hook when an error is thrown', async () => {
       const spy = sinon.spy()
