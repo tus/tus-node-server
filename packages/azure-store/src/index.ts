@@ -10,7 +10,6 @@ import {
   DataStore,
   ERRORS,
   type KvStore,
-  MemoryKvStore,
   Metadata,
   TUS_RESUMABLE,
   Upload,
@@ -19,6 +18,7 @@ import debug from 'debug'
 
 type Options =
   | {
+      /** @deprecated Not used anymore. The store always asks Azure for the current state. */
       cache?: KvStore<Upload>
       client: ContainerClient
       account?: never
@@ -26,6 +26,7 @@ type Options =
       containerName?: never
     }
   | {
+      /** @deprecated Not used anymore. The store always asks Azure for the current state. */
       cache?: KvStore<Upload>
       client?: never
       account: string
@@ -44,13 +45,11 @@ const log = debug('tus-node-server:stores:azurestore')
  * @author Bharath Battaje <bharathraob@gmail.com>
  */
 export class AzureStore extends DataStore {
-  private cache: KvStore<Upload>
   private containerClient: ContainerClient
   private containerName: string
 
   constructor(options: Options) {
     super()
-    this.cache = options.cache ?? new MemoryKvStore<Upload>()
     this.extensions = ['creation', 'creation-defer-length']
 
     if (options.client) {
@@ -82,13 +81,10 @@ export class AzureStore extends DataStore {
   }
 
   /**
-   * Saves upload metadata to blob metada. Also upload metadata
-   * gets saved in local cache as well to avoid calling azure server everytime.
+   * Saves upload metadata to blob metadata.
    */
   private async saveMetadata(appendBlobClient: AppendBlobClient, upload: Upload) {
     log(`[${upload.id}] saving metadata`)
-
-    await this.cache.set(appendBlobClient.url, upload)
 
     await appendBlobClient.setMetadata(
       {
@@ -107,16 +103,9 @@ export class AzureStore extends DataStore {
 
   /**
    * Retrieves upload metadata previously saved.
-   * It tries to get from local cache, else get from the blob metadata.
+   * This is not cached, because another request or server can change the upload at any time.
    */
   private async getMetadata(appendBlobClient: AppendBlobClient): Promise<Upload> {
-    const cached = await this.cache.get(appendBlobClient.url)
-
-    if (cached) {
-      log(`[${cached.id}] metadata returned from cache`)
-      return cached
-    }
-
     let propertyData: BlobGetPropertiesResponse
     try {
       propertyData = await appendBlobClient.getProperties()
@@ -137,8 +126,6 @@ export class AzureStore extends DataStore {
       offset: propertyData.contentLength ?? storedUpload.offset,
       metadata: storedUpload.metadata ? Metadata.parse(storedUpload.metadata) : {},
     })
-
-    await this.cache.set(appendBlobClient.url, upload)
 
     log('metadata returned from blob get properties')
 
@@ -241,7 +228,6 @@ export class AzureStore extends DataStore {
         })
       } catch (error) {
         log('Error while appending the data.', error)
-        await this.clearCache(appendBlobClient)
         // The response can be lost although the data was stored. The blob is up to date then.
         if (await this.endsWith(appendBlobClient, buf, offset)) {
           return newOffset
@@ -261,11 +247,9 @@ export class AzureStore extends DataStore {
     } catch (error) {
       // The data is stored, and getMetadata uses the length of the blob as the offset.
       log('Error while saving the metadata.', error)
-      await this.clearCache(appendBlobClient)
     }
 
     if (newOffset === upload.size) {
-      await this.clearCache(appendBlobClient)
       log(`file upload completed successfully [${id}]`)
     }
 
@@ -286,14 +270,6 @@ export class AzureStore extends DataStore {
     } catch (error) {
       log('Error while reading the stored data.', error)
       return false
-    }
-  }
-
-  private async clearCache(appendBlobClient: AppendBlobClient) {
-    try {
-      await this.cache.delete(appendBlobClient.url)
-    } catch (error) {
-      log('Error while clearing the cache.', error)
     }
   }
 

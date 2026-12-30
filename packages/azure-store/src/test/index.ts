@@ -4,7 +4,7 @@ import path from 'node:path'
 import {PassThrough, Readable} from 'node:stream'
 import {ContainerClient} from '@azure/storage-blob'
 import {AzureStore} from '@tus/azure-store'
-import {type KvStore, Metadata, Upload} from '@tus/utils'
+import {Metadata, Upload} from '@tus/utils'
 import * as shared from '../../../utils/dist/test/stores.js'
 
 const fixturesPath = path.resolve('../', '../', 'test', 'fixtures')
@@ -70,7 +70,7 @@ describe('AzureStore persisted metadata', () => {
 describe('AzureStore failed writes', () => {
   // An append blob in memory. `fail` is called before or after the data is stored.
   type Fail = {before?: () => void; after?: () => void; metadata?: () => void}
-  const createStore = async (fail: Fail = {}, cache?: KvStore<Upload>) => {
+  const createStore = async (fail: Fail = {}, deferred = false) => {
     const blob = {data: '', metadata: {}}
     const client = {
       containerName: 'container',
@@ -101,8 +101,9 @@ describe('AzureStore failed writes', () => {
         },
       }),
     } as unknown as ContainerClient
-    const store = new AzureStore({client, cache})
-    await store.create(new Upload({id: 'failed-write', offset: 0, size: 10}))
+    const store = new AzureStore({client})
+    const size = deferred ? undefined : 10
+    await store.create(new Upload({id: 'failed-write', offset: 0, size}))
     return {store, blob}
   }
   const fail = () => {
@@ -158,27 +159,23 @@ describe('AzureStore failed writes', () => {
     assert.equal((await store.getUpload('failed-write')).offset, 7)
   })
 
-  it('reports the right offset when the cache can not be updated', async () => {
-    const values = new Map<string, string>()
-    let works = true
-    const cache = {
-      get: async (key: string) =>
-        values.has(key) && JSON.parse(values.get(key) as string),
-      set: async (key: string, value: Upload) => {
-        if (!works) fail()
-        values.set(key, JSON.stringify(value))
-      },
-      delete: async (key: string) => {
-        values.delete(key)
-      },
-    } as KvStore<Upload>
-    const {store} = await createStore({}, cache)
-    works = false
-    const stream = Readable.from([Buffer.from('01234')])
+  it('does not report a declared length that is not saved', async () => {
+    const {store, blob} = await createStore({metadata: fail}, true)
+    blob.data = '0123456789'
 
-    assert.equal(await store.write(stream, 'failed-write', 0), 5)
-    works = true
-    assert.equal((await store.getUpload('failed-write')).offset, 5)
+    await assert.rejects(store.declareUploadLength('failed-write', 10), /not available/)
+    assert.equal((await store.getUpload('failed-write')).size, undefined)
+  })
+
+  it('reports the offset after another server continued the upload', async () => {
+    const {store} = await createStore()
+    const other = new AzureStore({
+      client: (store as unknown as {containerClient: ContainerClient}).containerClient,
+    })
+    await store.write(Readable.from([Buffer.from('01234')]), 'failed-write', 0)
+    await other.write(Readable.from([Buffer.from('56')]), 'failed-write', 5)
+
+    assert.equal((await store.getUpload('failed-write')).offset, 7)
   })
 
   it('finishes when only the metadata can not be saved', async () => {

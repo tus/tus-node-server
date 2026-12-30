@@ -90,8 +90,8 @@ connection details, and the Azure SDK pipeline yourself.
 
 #### `options.cache`
 
-Provide your own cache solution for the metadata of uploads ([`KvStore`][]) to reduce the calls to storage server.
-Default is ([`MemoryKvStore`][]) which stores the data in memory.
+Deprecated and not used anymore. The store always asks Azure for the current state of an
+upload, so several servers can use the same container without a shared cache.
 
 ## Extensions
 
@@ -133,7 +133,4 @@ See
 [termination]: https://tus.io/protocols/resumable-upload.html#termination
 [concatenation]: https://tus.io/protocols/resumable-upload.html#concatenation
 [`cleanUpExpiredUploads`]: https://github.com/tus/tus-node-server/tree/main/packages/server#cleanupexpireduploads
-[kvstores]: https://github.com/tus/tus-node-server/tree/main/packages/server#kvstores
-[`KvStore`]: https://github.com/tus/tus-node-server/blob/main/packages/utils/src/kvstores/Types.ts
-[`MemoryKvStore`]: https://github.com/tus/tus-node-server/blob/main/packages/utils/src/kvstores/MemoryKvStore.ts
 [`ContainerClient`]: https://learn.microsoft.com/javascript/api/@azure/storage-blob/containerclient
