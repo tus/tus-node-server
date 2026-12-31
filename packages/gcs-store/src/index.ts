@@ -31,7 +31,13 @@ async function* readFile(file: File, signal: AbortSignal) {
   file.interceptors.push({request: (options) => ({uri: '', ...options, maxRetries: 0})})
   const {retryOptions} = file.storage
   // The SDK sets the defaults of these options, but their types don't say so.
-  const {maxRetries = 3, retryDelayMultiplier = 2, maxRetryDelay = 64} = retryOptions
+  const {
+    maxRetries = 3,
+    retryDelayMultiplier = 2,
+    maxRetryDelay = 64,
+    totalTimeout = 600,
+  } = retryOptions
+  const deadline = Date.now() + totalTimeout * 1000
   // The SDK also sets `autoRetry` to false for a moment during some other requests.
   const isRetryOff = () => retryOptions.autoRetry === false
   const wasRetryOff = isRetryOff()
@@ -40,7 +46,11 @@ async function* readFile(file: File, signal: AbortSignal) {
     const source = file.createReadStream()
     let hasData = false
     const stop = () => source.destroy()
-    source.once('response', () => signal.addEventListener('abort', stop))
+    source.once('response', () => {
+      signal.addEventListener('abort', stop)
+      // The SDK only starts to use the source after this event.
+      if (signal.aborted) setImmediate(stop)
+    })
     try {
       for await (const chunk of source) {
         hasData = true
@@ -49,14 +59,24 @@ async function* readFile(file: File, signal: AbortSignal) {
       return
       // biome-ignore lint/suspicious/noExplicitAny: errors of the SDK have a code
     } catch (error: any) {
-      if ((wasRetryOff && isRetryOff()) || retries >= maxRetries || hasData) throw error
+      if (
+        (wasRetryOff && isRetryOff()) ||
+        retries >= maxRetries ||
+        Date.now() >= deadline ||
+        hasData
+      )
+        throw error
       // Like the SDK, always retry if there was no response at all.
       if (error.name !== 'FetchError' && !retryOptions.retryableErrorFn?.(error)) {
         throw error
       }
       log(error)
       const delay = retryDelayMultiplier ** (retries + 1) + Math.random()
-      await setTimeout(Math.min(delay, maxRetryDelay) * 1000, undefined, {signal})
+      await setTimeout(
+        Math.min(delay * 1000, maxRetryDelay * 1000, deadline - Date.now()),
+        undefined,
+        {signal}
+      )
     } finally {
       signal.removeEventListener('abort', stop)
     }

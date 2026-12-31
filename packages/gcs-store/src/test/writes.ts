@@ -28,11 +28,11 @@ describe('GCSStore writes', () => {
     }
   }
   /** Hold back the first operation of this type until the returned function is called. */
-  const holdBack = (operation: Operation) => {
+  const holdBack = (operation: Operation, fault?: 'stall') => {
     let release = () => {}
     let reach = () => {}
-    const released = new Promise<undefined>((resolve) => {
-      release = () => resolve(undefined)
+    const released = new Promise<typeof fault>((resolve) => {
+      release = () => resolve(fault)
     })
     const reached = new Promise<void>((resolve) => {
       reach = resolve
@@ -291,6 +291,31 @@ describe('GCSStore writes', () => {
     readable.destroy()
     await setTimeout(300)
     assert.equal(count, 1)
+  })
+
+  it('stops the retries after the total timeout', async () => {
+    await write('01234', 0)
+    Object.assign(bucket.storage.retryOptions, {maxRetryDelay: 0.05, totalTimeout: 0.08})
+    let count = 0
+    gcs.onOperation = () => {
+      count++
+      return 503
+    }
+    await assert.rejects(buffer(store.read('id')), {code: 503})
+    assert.ok(count < 4, `${count} requests`)
+  })
+
+  it('closes a download if the reader stopped before the response', async () => {
+    await write('01234', 0)
+    const {reached, release} = holdBack('get', 'stall')
+    await assertNothingUnhandled(async () => {
+      const readable = store.read('id').resume()
+      await reached
+      readable.destroy()
+      release()
+      await setTimeout(200)
+    })
+    assert.ok(gcs.operations.includes('closed id'))
   })
 
   it('survives a reader that stops before the response arrives', async () => {
