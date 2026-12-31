@@ -185,8 +185,13 @@ export class FakeGCS {
       return
     }
     if (result.status === 200 && url.searchParams.get('alt') === 'media') {
+      // Node.js 20 also emits `finish` if the client closed the connection.
+      let isFinished = false
+      res.once('finish', () => {
+        isFinished = !req.socket.destroyed
+      })
       res.once('close', () => {
-        if (!res.writableFinished) this.operations.push(`closed ${name}`)
+        if (!isFinished) this.operations.push(`closed ${name}`)
       })
       res.end(this.objects.get(name)?.data)
       return
