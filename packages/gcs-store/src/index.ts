@@ -25,38 +25,35 @@ async function isStored(file: File, write_id: string) {
 /**
  * Yields the data of a file, and retries failed requests itself. When the SDK retries a download,
  * it destroys a stream that it still needs. This causes an unhandled rejection, which stops the
- * process. The same happens if its stream is destroyed before the response arrives, but a
- * generator only stops once it has the first data.
+ * process. The same happens if its stream is destroyed before the response arrives.
  */
-async function* readFile(file: File) {
+async function* readFile(file: File, signal: AbortSignal) {
   file.interceptors.push({request: (options) => ({uri: '', ...options, maxRetries: 0})})
   // The SDK sets the defaults of these options, but their types don't say so.
-  const {
-    autoRetry,
-    maxRetries = 3,
-    retryDelayMultiplier = 2,
-    maxRetryDelay = 64,
-    retryableErrorFn,
-  } = file.storage.retryOptions
+  const {retryOptions} = file.storage
+  const {maxRetries = 3, retryDelayMultiplier = 2, maxRetryDelay = 64} = retryOptions
 
-  for (let retries = 0; ; retries++) {
+  for (let retries = 0; !signal.aborted; retries++) {
+    const source = file.createReadStream()
     let hasData = false
+    signal.addEventListener('abort', () => hasData && source.destroy(), {once: true})
     try {
-      for await (const chunk of file.createReadStream()) {
+      for await (const chunk of source) {
         hasData = true
         yield chunk
       }
       return
       // biome-ignore lint/suspicious/noExplicitAny: errors of the SDK have a code
     } catch (error: any) {
+      if (retryOptions.autoRetry === false || retries >= maxRetries || hasData)
+        throw error
       // Like the SDK, always retry if there was no response at all.
-      const isRetryable = error.name === 'FetchError' || retryableErrorFn?.(error)
-      if (autoRetry === false || retries >= maxRetries || hasData || !isRetryable) {
+      if (error.name !== 'FetchError' && !retryOptions.retryableErrorFn?.(error)) {
         throw error
       }
       log(error)
       const delay = retryDelayMultiplier ** (retries + 1) + Math.random()
-      await setTimeout(Math.min(delay, maxRetryDelay) * 1000)
+      await setTimeout(Math.min(delay, maxRetryDelay) * 1000, undefined, {signal})
     }
   }
 }
@@ -110,7 +107,17 @@ export class GCSStore extends DataStore {
   }
 
   read(file_id: string) {
-    return stream.Readable.from(readFile(this.bucket.file(file_id)), {objectMode: false})
+    const abort = new AbortController()
+    const readable = new stream.PassThrough()
+    readable.once('close', () => abort.abort())
+    stream.pipeline(
+      readFile(this.bucket.file(file_id), abort.signal),
+      readable,
+      (error) => {
+        if (error) log(error)
+      }
+    )
+    return readable
   }
 
   /**

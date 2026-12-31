@@ -244,6 +244,21 @@ describe('GCSStore writes', () => {
     })
   }
 
+  it('stops the retries if nobody reads anymore', async () => {
+    await write('01234', 0)
+    let count = 0
+    gcs.onOperation = () => {
+      count++
+      return 503
+    }
+    const readable = store.read('id').resume()
+    while (!count) await setTimeout(1)
+    await setTimeout(5)
+    readable.destroy()
+    await setTimeout(300)
+    assert.equal(count, 1)
+  })
+
   it('survives a reader that stops before the response arrives', async () => {
     await write('01234', 0)
     const {reached, release} = holdBack('get')
