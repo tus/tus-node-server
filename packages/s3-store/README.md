@@ -168,6 +168,10 @@ extensions in `@tus/s3-store`.
 
 ### Termination
 
+Terminating a finished upload deletes its object from the bucket. Set
+[`disableTerminationForFinishedUploads`][] on the server if clients should not be able to
+do that.
+
 After a multipart upload is aborted, no additional parts can be uploaded using that upload
 ID. The storage consumed by any previously uploaded parts will be freed. However, if any
 part uploads are currently in progress, those part uploads might or might not succeed. As
@@ -286,5 +290,6 @@ See
 [concatenation]: https://tus.io/protocols/resumable-upload.html#concatenation
 [cleanExpiredUploads]: https://github.com/tus/tus-node-server/tree/main/packages/server#servercleanupexpireduploads
 [lifecyle]: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html
+[`disableTerminationForFinishedUploads`]: https://github.com/tus/tus-node-server/tree/main/packages/server#optionsdisableterminationforfinisheduploads
 [kvstores]: https://github.com/tus/tus-node-server/tree/main/packages/server#kvstores
 [`KvStore`]: https://github.com/tus/tus-node-server/blob/main/packages/utils/src/kvstores/Types.ts

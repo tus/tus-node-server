@@ -4,7 +4,7 @@ import {strict as assert} from 'node:assert'
 
 import sinon from 'sinon'
 
-import {ERRORS, EVENTS, DataStore, type CancellationContext} from '@tus/utils'
+import {ERRORS, EVENTS, DataStore, Upload, type CancellationContext} from '@tus/utils'
 import {DeleteHandler} from '../handlers/DeleteHandler.js'
 import {MemoryLocker} from '@tus/server'
 import {createContext} from './utils.js'
@@ -53,6 +53,23 @@ describe('DeleteHandler', () => {
     })
     handler.send(req, context)
   })
+
+  for (const disabled of [undefined, true]) {
+    it(`must tell the store ${disabled ? '' : 'not '}to keep an upload that finishes meanwhile`, async () => {
+      const handler = new DeleteHandler(fake_store, {
+        relativeLocation: true,
+        disableTerminationForFinishedUploads: disabled,
+        path,
+        locker: new MemoryLocker(),
+      })
+      fake_store.getUpload.resolves(new Upload({id: '1234', offset: 1, size: 2}))
+      fake_store.remove.resolves()
+      await handler.send(req, context)
+      sinon.assert.calledOnceWithExactly(fake_store.remove, '1234', {
+        keepFinished: disabled,
+      })
+    })
+  }
 
   it('must not allow terminating an upload if already completed', async () => {
     const handler = new DeleteHandler(fake_store, {

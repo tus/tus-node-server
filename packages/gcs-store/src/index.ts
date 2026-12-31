@@ -1,4 +1,5 @@
-import type {Bucket, CreateWriteStreamOptions} from '@google-cloud/storage'
+import type {Bucket, CreateWriteStreamOptions, File} from '@google-cloud/storage'
+import {randomUUID} from 'node:crypto'
 import stream from 'node:stream'
 import type http from 'node:http'
 import debug from 'debug'
@@ -8,6 +9,17 @@ import {ERRORS, TUS_RESUMABLE, Upload, DataStore} from '@tus/utils'
 const log = debug('tus-node-server:stores:gcsstore')
 
 type Options = {bucket: Bucket}
+
+/** Whether the last write to the object is the one with this id. */
+async function isStored(file: File, write_id: string) {
+  try {
+    const [{metadata}] = await file.getMetadata()
+    return metadata?.write_id === write_id
+  } catch (error) {
+    log(error)
+    return false
+  }
+}
 
 export class GCSStore extends DataStore {
   bucket: Bucket
@@ -63,32 +75,51 @@ export class GCSStore extends DataStore {
 
   /**
    * Get the file metatata from the object in GCS, then upload a new version
-   * passing through the metadata to the new version.
+   * passing through the metadata to the new version. This only succeeds if the
+   * object did not change in the meantime.
    */
-  write(
+  async write(
     readable: http.IncomingMessage | stream.Readable,
     id: string,
     offset: number
   ): Promise<number> {
+    if (!id) {
+      throw ERRORS.FILE_NOT_FOUND
+    }
+
     // GCS Doesn't persist metadata within versions,
     // get that metadata first
-    return this.getUpload(id).then((upload) => {
+    const file = this.bucket.file(id)
+    return this.#readUpload(file).then((upload) => {
       return new Promise((resolve, reject) => {
-        const file = this.bucket.file(id)
-        const destination = upload.offset === 0 ? file : this.bucket.file(`${id}_patch`)
+        // The server compares the offsets, too, but the upload can have changed since then.
+        if (offset !== upload.offset) {
+          reject(ERRORS.INVALID_OFFSET)
+          return
+        }
 
-        upload.offset = offset
+        const {generation, metageneration, contentType} = file.metadata
+        // Makes `createWriteStream` send `ifGenerationMatch`. Its `preconditionOpts` would also
+        // enable the stream retries of the SDK, which can stop the process with an unhandled error.
+        file.generation = Number(generation)
+        const write_id = randomUUID()
+        // Data for a later offset first goes to an object that only this request uses.
+        const destination =
+          upload.offset === 0 ? file : this.bucket.file(`${id}_patch_${write_id}`)
 
         const options = {
-          contentType: upload.metadata?.contentType || undefined,
+          contentType: upload.metadata?.contentType || contentType,
           metadata: {
             metadata: {
               tus_version: TUS_RESUMABLE,
               ...this.#stringifyUploadKeys(upload),
+              write_id,
             },
           },
         } satisfies CreateWriteStreamOptions
-        const write_stream = destination.createWriteStream(options)
+        const write_stream = destination.createWriteStream(
+          file === destination ? options : {}
+        )
         if (!write_stream || readable.destroyed) {
           reject(ERRORS.FILE_WRITE_ERROR)
           return
@@ -99,29 +130,53 @@ export class GCSStore extends DataStore {
           bytes_received += buffer.length
         })
         stream.pipeline(readable, write_stream, async (e) => {
-          if (e) {
-            log(e)
-            try {
-              await destination.delete({ignoreNotFound: true})
-            } finally {
-              reject(ERRORS.FILE_WRITE_ERROR)
+          // biome-ignore lint/suspicious/noExplicitAny: errors of the SDK have a code
+          let error: any = e
+          if (file !== destination) {
+            // `bucket.combine` can't set the metadata, and GCS does not copy it from the sources.
+            // Without the precondition, a retry could append the same data twice.
+            error ??= await file
+              .request({
+                method: 'POST',
+                uri: '/compose',
+                qs: {
+                  ifGenerationMatch: generation,
+                  ifMetagenerationMatch: metageneration,
+                },
+                json: {
+                  destination: {contentType: options.contentType, ...options.metadata},
+                  sourceObjects: [
+                    {name: file.name, generation},
+                    {name: destination.name, generation: destination.metadata.generation},
+                  ],
+                },
+              })
+              .then(
+                () => null,
+                (reason) => reason
+              )
+          }
+          if (error) {
+            log(error)
+            // The response can be lost although the data was stored. But with this code, the SDK
+            // found wrong data in the object and could not delete it.
+            if (
+              error.code !== 'FILE_NO_UPLOAD_DELETE' &&
+              (await isStored(file, write_id))
+            ) {
+              error = null
             }
+          }
+          if (file !== destination) {
+            await destination.delete({ignoreNotFound: true}).catch(log)
+          }
+          if (error) {
+            // 412: the object changed since its metadata was loaded.
+            const isConflict = Number(error.code ?? error.status) === 412
+            reject(isConflict ? ERRORS.INVALID_OFFSET : ERRORS.FILE_WRITE_ERROR)
           } else {
             log(`${bytes_received} bytes written`)
-            try {
-              if (file !== destination) {
-                await this.bucket.combine([file, destination], file)
-                await Promise.all([
-                  file.setMetadata(options.metadata),
-                  destination.delete({ignoreNotFound: true}),
-                ])
-              }
-
-              resolve(bytes_received)
-            } catch (error) {
-              log(error)
-              reject(ERRORS.FILE_WRITE_ERROR)
-            }
+            resolve(bytes_received)
           }
         })
       })
@@ -129,14 +184,17 @@ export class GCSStore extends DataStore {
   }
 
   getUpload(id: string): Promise<Upload> {
-    return new Promise((resolve, reject) => {
-      if (!id) {
-        reject(ERRORS.FILE_NOT_FOUND)
-        return
-      }
+    if (!id) {
+      return Promise.reject(ERRORS.FILE_NOT_FOUND)
+    }
+    return this.#readUpload(this.bucket.file(id))
+  }
 
+  #readUpload(file: File): Promise<Upload> {
+    const id = file.name
+    return new Promise((resolve, reject) => {
       // biome-ignore lint/suspicious/noExplicitAny: todo
-      this.bucket.file(id).getMetadata((error: any, metadata: any) => {
+      file.getMetadata((error: any, metadata: any) => {
         if (error && error.code === 404) {
           return reject(ERRORS.FILE_NOT_FOUND)
         }
@@ -144,6 +202,11 @@ export class GCSStore extends DataStore {
         if (error) {
           log('[GCSDataStore] getFileMetadata', error)
           return reject(error)
+        }
+
+        // Not an upload, or one that lost its metadata in an older version of this store.
+        if (!metadata.metadata?.tus_version) {
+          return reject(ERRORS.FILE_NOT_FOUND)
         }
 
         const {size, metadata: meta} = metadata.metadata
@@ -172,7 +235,7 @@ export class GCSStore extends DataStore {
    */
   #stringifyUploadKeys(upload: Upload) {
     return {
-      size: upload.size ?? null,
+      ...(upload.size === undefined ? {} : {size: upload.size}),
       sizeIsDeferred: `${upload.sizeIsDeferred}`,
       offset: upload.offset,
       metadata: JSON.stringify(upload.metadata),

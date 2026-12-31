@@ -6,11 +6,15 @@ import fs from 'node:fs/promises'
 import http from 'node:http'
 import type {AddressInfo} from 'node:net'
 import path from 'node:path'
+import {Readable} from 'node:stream'
+import {setTimeout as sleep} from 'node:timers/promises'
 import {FileStore} from '@tus/file-store'
-import {Server} from '@tus/server'
+import {MemoryLocker, Server, type ServerOptions} from '@tus/server'
 import {DataStore, ERRORS, EVENTS, Metadata, TUS_RESUMABLE, Upload} from '@tus/utils'
 import httpMocks from 'node-mocks-http'
 import sinon from 'sinon'
+import type {ServerRequest} from 'srvx'
+import {NodeRequest, sendNodeResponse} from 'srvx/node'
 import request from 'supertest'
 import Throttle from 'throttle'
 
@@ -176,6 +180,47 @@ describe('Server', () => {
       assert.deepEqual(res.headers['set-cookie'], ['a=1', 'b=2'])
     })
 
+    it('should 412 !OPTIONS requests with an unsupported version', async () => {
+      const {headers} = await request(listener)
+        .post(server.options.path)
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Length', '5')
+        .expect(201)
+      const file = new URL(headers.location, 'http://localhost').pathname
+      const onIncomingRequest = sinon.stub().resolves()
+      server.options.onIncomingRequest = onIncomingRequest
+
+      try {
+        const requests = [
+          request(listener).post(server.options.path).set('Upload-Length', '5'),
+          // The version decides the status if other headers are invalid too.
+          request(listener).post(server.options.path).set('Upload-Length', '-3'),
+          request(listener)
+            .patch(file)
+            .set('Upload-Offset', '0')
+            .set('Content-Type', 'application/offset+octet-stream')
+            .send('hello'),
+          request(listener).head(file),
+          request(listener).delete(file),
+        ]
+        for (const req of requests) {
+          const res = await req.set('Tus-Resumable', '0.0.1')
+          assert.equal(res.status, 412)
+          assert.equal(res.headers['tus-version'], '1.0.0')
+          assert.match(res.headers['access-control-expose-headers'], /Tus-Version/)
+        }
+        assert.equal(onIncomingRequest.callCount, 0)
+      } finally {
+        server.options.onIncomingRequest = undefined
+      }
+
+      await request(listener)
+        .head(file)
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .expect(200)
+        .expect('Upload-Offset', '0')
+    })
+
     it('should include CORS headers on 412 and validation 400 responses', async () => {
       const origin = 'https://app.example.com'
       const corsServer = new Server({
@@ -263,6 +308,58 @@ describe('Server', () => {
       const res = await response
       assert.equal(res.status, ERRORS.ABORTED.status_code)
       assert.equal(await res.text(), ERRORS.ABORTED.body)
+    })
+
+    it('should stop and release the lock when the signal of a handleWeb request aborts', async () => {
+      const datastore = new DataStore()
+      sinon
+        .stub(datastore, 'getUpload')
+        .resolves(new Upload({id: 'web-abort', offset: 0, size: 10}))
+      const {started} = stubWriteUntilEnd(datastore)
+      const locker = new MemoryLocker()
+      const client = new AbortController()
+
+      const response = new Server({path: '/files', datastore, locker}).handleWeb(
+        new Request('http://localhost/files/web-abort', {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/offset+octet-stream',
+            'Tus-Resumable': TUS_RESUMABLE,
+            'Upload-Offset': '0',
+          },
+          duplex: 'half',
+          // The body never ends, like the one of a client that is gone.
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(Buffer.from('chunk'))
+            },
+          }),
+          signal: client.signal,
+        })
+      )
+      await started
+      assert.equal(locker.locks.size, 1)
+      client.abort()
+
+      const res = await Promise.race([response, sleep(1000)])
+      assert.ok(res, 'the request should not wait for the rest of the body')
+      assert.equal(res.headers.get('Upload-Offset'), '5')
+      assert.equal(locker.locks.size, 0)
+    })
+
+    it('should not take a lock for a handleWeb request that was aborted before', async () => {
+      const datastore = new DataStore()
+      const remove = sinon.spy(datastore, 'remove')
+      const response = await new Server({path: '/files', datastore}).handleWeb(
+        new Request('http://localhost/files/web-aborted', {
+          method: 'DELETE',
+          headers: {'Tus-Resumable': TUS_RESUMABLE},
+          signal: AbortSignal.abort(),
+        })
+      )
+
+      assert.equal(response.status, ERRORS.ERR_LOCK_TIMEOUT.status_code)
+      assert.equal(remove.called, false)
     })
 
     it('should gracefully finish a partial write when a Node client disconnects', async () => {
@@ -360,6 +457,34 @@ describe('Server', () => {
         .expect(404, {}, done)
     })
 
+    it('HEAD should prevent caching of 404 and 410 responses', async () => {
+      const datastore = new FileStore({directory, expirationPeriodInMilliseconds: 1})
+      const expiringListener = new Server({path: '/files', datastore}).listen()
+      const {id} = await datastore.create(
+        new Upload({
+          id: 'expired',
+          offset: 0,
+          size: 5,
+          creation_date: new Date(0).toISOString(),
+        })
+      )
+
+      try {
+        await request(expiringListener)
+          .head('/files/unknown')
+          .set('Tus-Resumable', TUS_RESUMABLE)
+          .expect(404)
+          .expect('Cache-Control', 'no-store')
+        await request(expiringListener)
+          .head(`/files/${id}`)
+          .set('Tus-Resumable', TUS_RESUMABLE)
+          .expect(410)
+          .expect('Cache-Control', 'no-store')
+      } finally {
+        expiringListener.close()
+      }
+    })
+
     it('POST should require Upload-Length header', (done) => {
       request(listener)
         .post(server.options.path)
@@ -381,6 +506,16 @@ describe('Server', () => {
         .set('Tus-Resumable', TUS_RESUMABLE)
         .set('Upload-Metadata', '')
         .expect(400, 'Invalid upload-metadata\n', done)
+    })
+
+    it('PATCH should 415 an unsupported Content-Type', (done) => {
+      request(listener)
+        .patch(`${server.options.path}/123`)
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Offset', '0')
+        .set('Content-Type', 'text/plain')
+        .send('hello')
+        .expect(415, 'Invalid content-type\n', done)
     })
 
     it('DELETE should return 404 when file does not exist', (done) => {
@@ -428,17 +563,272 @@ describe('Server', () => {
       request(listener).get('/').set('Tus-Resumable', TUS_RESUMABLE).expect(404, {}, done)
     })
 
-    it.skip('should allow overriding the HTTP method', (done) => {
-      const req = httpMocks.createRequest({
-        headers: {'x-http-method-override': 'OPTIONS'},
-        method: 'GET',
+    it('should allow overriding the HTTP method', async () => {
+      const {headers} = await request(listener)
+        .post('/test/output')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Length', '5')
+        .expect(201)
+      const path = new URL(headers.location, 'http://localhost').pathname
+
+      await request(listener)
+        .post(path)
+        .set('X-HTTP-Method-Override', 'PATCH')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Offset', '0')
+        .set('Content-Type', 'application/offset+octet-stream')
+        .send('hello')
+        .expect(204)
+        .expect('Upload-Offset', '5')
+
+      await request(listener)
+        .post(path)
+        .set('X-HTTP-Method-Override', 'DELETE')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .expect(204)
+      await request(listener).head(path).set('Tus-Resumable', TUS_RESUMABLE).expect(404)
+    })
+
+    it('should show the overriding HTTP method to hooks', async () => {
+      const methods: string[] = []
+      const hookServer = new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+        onIncomingRequest: async (req) => {
+          methods.push(req.method, `copy ${req.clone().method}`)
+        },
+        onUploadFinish: async (req) => {
+          methods.push(`finish ${req.method}`)
+          return {}
+        },
+      })
+      const send = (url: string, headers: Record<string, string>, body?: string) =>
+        hookServer.handleWeb(
+          new Request(url, {
+            method: 'POST',
+            headers: {'Tus-Resumable': TUS_RESUMABLE, ...headers},
+            body,
+          })
+        )
+
+      const created = await send('http://localhost/files', {'Upload-Defer-Length': '1'})
+      assert.equal(created.status, 201)
+      const patched = await send(
+        created.headers.get('Location') as string,
+        {
+          'X-HTTP-Method-Override': 'PATCH',
+          'Upload-Offset': '0',
+          'Upload-Length': '5',
+          'Content-Type': 'application/offset+octet-stream',
+        },
+        'hello'
+      )
+      assert.equal(patched.status, 204)
+      assert.equal(patched.headers.get('Upload-Offset'), '5')
+      assert.deepEqual(methods, [
+        'POST',
+        'copy POST',
+        'PATCH',
+        'copy PATCH',
+        'finish PATCH',
+      ])
+    })
+
+    it('should keep the platform context when overriding the HTTP method', async () => {
+      const seen: unknown[] = []
+      const hookServer = new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+        onIncomingRequest: async (req) => {
+          const platformReq = req as PlatformRequest
+          platformReq.context = {user: 'changed'}
+          seen.push(req.clone().method, platformReq.cookies, platformReq.context)
+        },
+      })
+      // Like NextRequest, which has getters on its prototype
+      class PlatformRequest extends Request {
+        context = {user: 'original'}
+        get cookies() {
+          return this.headers.get('cookie')
+        }
+      }
+      const req = new PlatformRequest('http://localhost/files/unknown', {
+        method: 'POST',
+        headers: {
+          'Tus-Resumable': TUS_RESUMABLE,
+          'X-HTTP-Method-Override': 'DELETE',
+          cookie: 'a=b',
+        },
       })
 
-      // @ts-expect-error todo
-      const res = new http.ServerResponse({method: 'OPTIONS'})
-      server.handle(req, res)
-      assert.equal(req.method, 'OPTIONS')
-      done()
+      const res = await hookServer.handleWeb(req)
+      assert.equal(res.status, 404)
+      assert.deepEqual(seen, ['DELETE', 'a=b', {user: 'changed'}])
+    })
+
+    it('should allow cloning a proxied request when overriding the HTTP method', async () => {
+      const seen: unknown[] = []
+      const hookServer = new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+        onIncomingRequest: async (req) => {
+          const clone = req.clone()
+          seen.push(req.method, clone.method, clone.clone().method, await clone.text())
+        },
+      })
+      // Like the App Router of Next.js
+      const wrap = (req: Request): Request =>
+        new Proxy(req, {
+          get(target, name) {
+            if (name === 'clone') return () => wrap(target.clone())
+            const value = Reflect.get(target, name, target)
+            return typeof value === 'function' ? value.bind(target) : value
+          },
+        })
+      const headers = {'Tus-Resumable': TUS_RESUMABLE}
+      const created = await hookServer.handleWeb(
+        wrap(
+          new Request('http://localhost/files', {
+            method: 'POST',
+            headers: {...headers, 'Upload-Length': '5'},
+          })
+        )
+      )
+
+      const res = await hookServer.handleWeb(
+        wrap(
+          new Request(created.headers.get('Location') as string, {
+            method: 'POST',
+            headers: {
+              ...headers,
+              'X-HTTP-Method-Override': 'PATCH',
+              'Upload-Offset': '0',
+              'Content-Type': 'application/offset+octet-stream',
+            },
+            body: 'hello',
+          })
+        )
+      )
+      assert.equal(res.status, 204)
+      assert.equal(res.headers.get('Upload-Offset'), '5')
+      assert.deepEqual(seen.slice(4), ['PATCH', 'PATCH', 'PATCH', 'hello'])
+    })
+
+    it('should keep the connection usable after rejecting an overridden request', async () => {
+      const agent = new http.Agent({keepAlive: true, maxSockets: 1})
+      const httpServer = server.listen({host: '127.0.0.1', port: 0})
+      await new Promise((resolve) => httpServer.once('listening', resolve))
+      const {port} = httpServer.address() as AddressInfo
+      const send = (method: string, headers: http.OutgoingHttpHeaders, body?: Buffer) =>
+        new Promise<{status?: number; reused: boolean}>((resolve, reject) => {
+          const req = http.request(
+            {agent, host: '127.0.0.1', port, method, path: '/test/output/file', headers},
+            (res) => {
+              res.resume()
+              res.on('end', () =>
+                resolve({status: res.statusCode, reused: req.reusedSocket})
+              )
+            }
+          )
+          req.on('error', reject)
+          req.end(body)
+        })
+
+      try {
+        const rejected = await send(
+          'POST',
+          {
+            'Tus-Resumable': TUS_RESUMABLE,
+            'X-HTTP-Method-Override': 'PATCH',
+            'Upload-Offset': '0',
+            'Content-Type': 'text/plain',
+          },
+          Buffer.alloc(1024 * 1024)
+        )
+        assert.equal(rejected.status, 415)
+        const next = await send('HEAD', {'Tus-Resumable': TUS_RESUMABLE})
+        assert.deepEqual(next, {status: 404, reused: true})
+      } finally {
+        agent.destroy()
+        httpServer.close()
+      }
+    })
+
+    it('should override the HTTP method of a Node.js request that was already read', async () => {
+      const seen: unknown[] = []
+      const hookServer = new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+        onIncomingRequest: async (req) => {
+          seen.push(
+            req.method,
+            req.clone().method,
+            Boolean((req as ServerRequest).runtime?.node)
+          )
+        },
+      })
+      const httpServer = http.createServer(async (req, res) => {
+        const webRequest = new NodeRequest({req, res})
+        // This makes srvx create the underlying web request, with the original method.
+        assert.equal(webRequest.bodyUsed, false)
+        await sendNodeResponse(res, await hookServer.handleWeb(webRequest))
+      })
+
+      const {headers} = await request(httpServer)
+        .post('/files')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Length', '5')
+        .expect(201)
+      await request(httpServer)
+        .post(new URL(headers.location, 'http://localhost').pathname)
+        .set('X-HTTP-Method-Override', 'PATCH')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Offset', '0')
+        .set('Content-Type', 'application/offset+octet-stream')
+        .send('hello')
+        .expect(204)
+        .expect('Upload-Offset', '5')
+      assert.deepEqual(seen, ['POST', 'POST', true, 'PATCH', 'PATCH', true])
+    })
+
+    it('should 404 an unknown overriding HTTP method', async () => {
+      for (const method of ['TRACE', 'PATCH, PATCH', 'constructor']) {
+        const headers = {'Tus-Resumable': TUS_RESUMABLE, 'X-HTTP-Method-Override': method}
+        await request(listener).post('/test/output/file').set(headers).expect(404)
+        const res = await server.handleWeb(
+          new Request('http://localhost/test/output/file', {method: 'POST', headers})
+        )
+        assert.equal(res.status, 404)
+      }
+    })
+
+    it('should read the body of a GET request that is overridden with PATCH', async () => {
+      const {headers} = await request(listener)
+        .post('/test/output')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Length', '5')
+        .expect(201)
+
+      await request(listener)
+        .get(new URL(headers.location, 'http://localhost').pathname)
+        .set('X-HTTP-Method-Override', 'PATCH')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Offset', '0')
+        .set('Content-Type', 'application/offset+octet-stream')
+        .send('hello')
+        .expect(204)
+        .expect('Upload-Offset', '5')
+    })
+
+    it('should validate the request as the overriding HTTP method', async () => {
+      await request(listener)
+        .post('/test/output/file')
+        .set('X-HTTP-Method-Override', 'PATCH')
+        .set('Tus-Resumable', TUS_RESUMABLE)
+        .set('Upload-Offset', '0')
+        .set('Content-Type', 'text/plain')
+        .send('hello')
+        .expect(415, 'Invalid content-type\n')
     })
 
     it('should return a wildcard origin if allowedOrigins is undefined', async () => {
@@ -610,6 +1000,118 @@ describe('Server', () => {
               done()
             })
         })
+    })
+  })
+
+  describe('cleanUpExpiredUploads', () => {
+    const expiration = 200
+
+    const startPatch = async (options: Partial<ServerOptions>) => {
+      const datastore = new FileStore({
+        // Other tests leave uploads behind that cleanup would count.
+        directory: await fs.mkdtemp(path.join(directory, 'expiration-')),
+        expirationPeriodInMilliseconds: expiration,
+      })
+      const onUploadFinish = sinon.stub().resolves({})
+      const server = new Server({
+        path: '/test/output',
+        datastore,
+        onUploadFinish,
+        ...options,
+      })
+      const upload = new Upload({id: 'expiring', size: 8, offset: 0})
+      await datastore.create(upload)
+
+      let body!: ReadableStreamDefaultController<Uint8Array>
+      const write = sinon.spy(datastore, 'write')
+      const patch = server.handleWeb(
+        new Request(`http://localhost/test/output/${upload.id}`, {
+          method: 'PATCH',
+          headers: {
+            'Tus-Resumable': TUS_RESUMABLE,
+            'Upload-Offset': '0',
+            'Content-Type': 'application/offset+octet-stream',
+          },
+          body: new ReadableStream({
+            start(controller) {
+              body = controller
+            },
+          }),
+          duplex: 'half',
+        } as RequestInit)
+      )
+      body.enqueue(Buffer.from('half'))
+      // The upload expires while the PATCH is writing.
+      await sleep(expiration + 50)
+      assert.equal(write.calledOnce, true)
+
+      return {server, datastore, upload, patch, body, onUploadFinish}
+    }
+
+    it('keeps an upload that a running PATCH finishes', async () => {
+      const {server, datastore, upload, patch, body, onUploadFinish} = await startPatch(
+        {}
+      )
+
+      const cleanup = server.cleanUpExpiredUploads()
+      await sleep(50)
+      body.enqueue(Buffer.from('half'))
+      body.close()
+
+      const response = await patch
+      assert.equal(response.status, 204)
+      assert.equal(response.headers.get('upload-offset'), '8')
+      assert.equal(await cleanup, 0)
+      assert.equal(onUploadFinish.calledOnce, true)
+      assert.equal((await datastore.getUpload(upload.id)).offset, 8)
+      await datastore.remove(upload.id)
+    })
+
+    it('stops a PATCH that does not finish in time before deleting its upload', async () => {
+      const {server, datastore, upload, patch, onUploadFinish} = await startPatch({
+        lockDrainTimeout: 50,
+      })
+
+      assert.equal(await server.cleanUpExpiredUploads(), 1)
+
+      const response = await patch
+      assert.equal(response.headers.get('upload-offset'), '4')
+      assert.equal(onUploadFinish.called, false)
+      await assert.rejects(datastore.getUpload(upload.id), {status_code: 404})
+    })
+
+    it('skips an upload that stays locked and deletes the others', async () => {
+      const {server, datastore, upload, patch, body} = await startPatch({
+        locker: Promise.resolve(new MemoryLocker({acquireLockTimeout: 50})),
+      })
+      const other = new Upload({
+        id: `${upload.id}-other`,
+        size: 8,
+        offset: 0,
+        creation_date: new Date(0).toISOString(),
+      })
+      await datastore.create(other)
+
+      assert.equal(await server.cleanUpExpiredUploads(), 1)
+      await assert.rejects(datastore.getUpload(other.id), {status_code: 404})
+
+      body.enqueue(Buffer.from('half'))
+      body.close()
+      assert.equal((await patch).headers.get('upload-offset'), '8')
+      assert.equal((await datastore.getUpload(upload.id)).offset, 8)
+      await datastore.remove(upload.id)
+    })
+
+    it('supports stores that ignore the lock', async () => {
+      class CustomStore extends DataStore {
+        extensions = ['expiration']
+        async deleteExpired() {
+          return 3
+        }
+      }
+      const server = new Server({path: '/test/output', datastore: new CustomStore()})
+
+      assert.equal(await server.cleanUpExpiredUploads(), 3)
     })
   })
 
@@ -856,6 +1358,38 @@ describe('Server', () => {
         .expect(500, 'no', done)
     })
 
+    for (const body of ['', 'data']) {
+      it(`should allow onUploadFinish to move the file of a POST with ${body.length} bytes`, async () => {
+        const datastore = new FileStore({
+          directory,
+          expirationPeriodInMilliseconds: 60_000,
+        })
+        const server = new Server({
+          path: '/test/output',
+          datastore,
+          async onUploadFinish(_, upload) {
+            await datastore.remove(upload.id)
+            return {}
+          },
+        })
+
+        const response = await server.handleWeb(
+          new Request('http://localhost/test/output', {
+            method: 'POST',
+            headers: {
+              'Tus-Resumable': TUS_RESUMABLE,
+              'Upload-Length': String(body.length),
+              'Content-Type': 'application/offset+octet-stream',
+            },
+            body,
+          })
+        )
+
+        assert.equal(response.status, 201)
+        assert.equal(response.headers.has('upload-expires'), false)
+      })
+    }
+
     it('should allow response to be changed in onUploadFinish', (done) => {
       const server = new Server({
         path: '/test/output',
@@ -918,6 +1452,123 @@ describe('Server', () => {
         })
     })
 
+    for (const deferred of [false, true]) {
+      it(`should call onUploadFinish after an oversized PATCH is resumed (${deferred ? 'deferred' : 'known'} length)`, async () => {
+        const onUploadFinish = sinon.stub().resolves()
+        const finished = sinon.spy()
+        const server = new Server({
+          path: '/files',
+          datastore: new FileStore({directory}),
+          onUploadFinish,
+        })
+        server.on(EVENTS.POST_FINISH, finished)
+        const send = (
+          method: string,
+          url: string,
+          headers = {},
+          body?: string | ReadableStream
+        ) =>
+          server.handleWeb(
+            new Request(url, {
+              method,
+              headers: {'Tus-Resumable': TUS_RESUMABLE, ...headers},
+              body,
+              duplex: 'half',
+            })
+          )
+        const patch = {'Content-Type': 'application/offset+octet-stream'}
+        const length = {'Upload-Length': '10'}
+
+        const created = await send(
+          'POST',
+          'http://localhost/files',
+          deferred ? {'Upload-Defer-Length': '1'} : length
+        )
+        const url = created.headers.get('Location') as string
+
+        // Without a Content-Length, the server only notices the third chunk when it arrives.
+        const oversized = await send(
+          'PATCH',
+          url,
+          {...patch, ...(deferred ? length : {}), 'Upload-Offset': '0'},
+          new ReadableStream({
+            async start(controller) {
+              for (const chunk of ['01234', '56789', 'A']) {
+                controller.enqueue(Buffer.from(chunk))
+                await sleep(20)
+              }
+              controller.close()
+            },
+          })
+        )
+        assert.equal(oversized.status, 413)
+        assert.equal(onUploadFinish.callCount, 0)
+
+        // A client that sees all bytes here is done and sends no other request.
+        const head = await send('HEAD', url)
+        assert.equal(head.status, 200)
+        const offset = Number.parseInt(head.headers.get('Upload-Offset') as string, 10)
+        assert.ok(offset < 10, `the upload should not look finished at ${offset}`)
+
+        const resumed = await send(
+          'PATCH',
+          url,
+          {...patch, 'Upload-Offset': String(offset)},
+          '0123456789'.slice(offset)
+        )
+        assert.equal(resumed.status, 204)
+        assert.equal(onUploadFinish.callCount, 1)
+        assert.equal(finished.callCount, 1)
+
+        const id = url.split('/').pop() as string
+        assert.equal(await fs.readFile(path.join(directory, id), 'utf8'), '0123456789')
+      })
+    }
+
+    it('should not finish a deferred upload when data follows the declared length', async () => {
+      const onUploadFinish = sinon.stub().resolves()
+      const server = new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+        onUploadFinish,
+      })
+      const send = (method: string, url: string, headers = {}, chunks: string[] = []) =>
+        server.handleWeb(
+          new Request(url, {
+            method,
+            headers: {'Tus-Resumable': TUS_RESUMABLE, ...headers},
+            // A stream has no Content-Length.
+            body: chunks.length
+              ? Readable.toWeb(Readable.from(chunks.map((chunk) => Buffer.from(chunk))))
+              : undefined,
+            duplex: 'half',
+          } as RequestInit)
+        )
+      const patch = {'Content-Type': 'application/offset+octet-stream'}
+
+      const created = await send('POST', 'http://localhost/files', {
+        'Upload-Defer-Length': '1',
+      })
+      const url = created.headers.get('Location') as string
+      await send('PATCH', url, {...patch, 'Upload-Offset': '0'}, ['01234'])
+
+      const atEnd = {...patch, 'Upload-Offset': '5'}
+      const oversized = await send('PATCH', url, {...atEnd, 'Upload-Length': '5'}, ['AB'])
+      assert.equal(oversized.status, 413)
+      assert.equal(onUploadFinish.callCount, 0)
+
+      const head = await send('HEAD', url)
+      assert.equal(head.headers.get('Upload-Offset'), '5')
+      assert.equal(head.headers.get('Upload-Length'), null)
+      assert.equal(head.headers.get('Upload-Defer-Length'), '1')
+
+      const resumed = await send('PATCH', url, {...atEnd, 'Upload-Length': '7'}, ['AB'])
+      assert.equal(resumed.status, 204)
+      assert.equal(onUploadFinish.callCount, 1)
+      const id = url.split('/').pop() as string
+      assert.equal(await fs.readFile(path.join(directory, id), 'utf8'), '01234AB')
+    })
+
     it('should fire onResponseError hook when an error is thrown', async () => {
       const spy = sinon.spy()
       const server = new Server({
@@ -942,6 +1593,53 @@ describe('Server', () => {
         .expect(404, 'custom-error')
 
       assert.equal(spy.calledOnce, true)
+    })
+
+    describe('errors without a body', () => {
+      const secret = 'arn:aws:iam::123456789012:user/tus is not authorized'
+      const {body: fallback} = ERRORS.UNKNOWN_ERROR
+
+      const respond = async (error: unknown, options: Partial<ServerOptions> = {}) => {
+        const datastore = new DataStore()
+        sinon.stub(datastore, 'getUpload').rejects(error)
+        const server = new Server({path: '/files', datastore, ...options})
+        const response = await server.handleWeb(
+          new Request('http://localhost/files/id', {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/offset+octet-stream',
+              'Tus-Resumable': TUS_RESUMABLE,
+              'Upload-Offset': '0',
+            },
+          })
+        )
+        return {status: response.status, body: await response.text()}
+      }
+
+      it('should not send the message of an unexpected error to the client', async () => {
+        assert.deepEqual(await respond(new Error(secret)), {status: 500, body: fallback})
+      })
+
+      it('should send the message of an error with a status_code', async () => {
+        const error = Object.assign(new Error('Quota exceeded'), {status_code: 403})
+        assert.deepEqual(await respond(error), {
+          status: 403,
+          body: `${fallback}Quota exceeded\n`,
+        })
+      })
+
+      it('should pass the unexpected error to onResponseError', async () => {
+        const error = new Error(secret)
+        const onResponseError = sinon.spy((_req: Request, err: unknown) => ({
+          status_code: 503,
+          body: (err as Error).message,
+        }))
+        assert.deepEqual(await respond(error, {onResponseError}), {
+          status: 503,
+          body: secret,
+        })
+        assert.equal(onResponseError.firstCall.args[1], error)
+      })
     })
 
     it('should omit the body when onResponseError returns a null-body status', async () => {

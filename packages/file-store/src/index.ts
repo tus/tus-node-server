@@ -9,7 +9,13 @@ import type http from 'node:http'
 import debug from 'debug'
 
 import {type Configstore, FileConfigstore} from './configstores/index.js'
-import {DataStore, Upload, ERRORS, isPathInsideDirectory} from '@tus/utils'
+import {
+  DataStore,
+  Upload,
+  ERRORS,
+  isPathInsideDirectory,
+  type WithUploadLock,
+} from '@tus/utils'
 
 export * from './configstores/index.js'
 
@@ -183,7 +189,9 @@ export class FileStore extends DataStore {
     await this.configstore.set(id, file)
   }
 
-  async deleteExpired(): Promise<number> {
+  async deleteExpired(
+    withLock: WithUploadLock = (_id, callback) => callback()
+  ): Promise<number> {
     if (!this.configstore.list) {
       throw ERRORS.UNSUPPORTED_EXPIRATION_EXTENSION
     }
@@ -193,19 +201,31 @@ export class FileStore extends DataStore {
     }
 
     const now = Date.now()
+    const isExpired = async (file_id: string) => {
+      const info = await this.getUpload(file_id)
+      return (
+        info.size !== info.offset &&
+        info.creation_date !== undefined &&
+        now > Date.parse(info.creation_date) + expiration
+      )
+    }
+    const isMissing = (error: unknown) =>
+      error === ERRORS.FILE_NOT_FOUND || error === ERRORS.FILE_NO_LONGER_EXISTS
     const toDelete: Promise<void>[] = []
     let deleted = 0
     const uploadKeys = await this.configstore.list()
     for (const file_id of uploadKeys) {
       try {
-        const info = await this.getUpload(file_id)
-        if (
-          info.size !== info.offset &&
-          info.creation_date &&
-          now > Date.parse(info.creation_date) + expiration
-        ) {
-          toDelete.push(
-            this.remove(file_id).then(
+        if (await isExpired(file_id)) {
+          const deletion = withLock(file_id, async () => {
+            // A request may have finished or removed the upload before we got the lock.
+            const expired = await isExpired(file_id).catch((error) => {
+              if (isMissing(error)) return false
+              throw error
+            })
+            if (!expired) return
+
+            await this.remove(file_id).then(
               () => {
                 deleted++
               },
@@ -223,10 +243,13 @@ export class FileStore extends DataStore {
                 throw error
               }
             )
-          )
+          })
+          // Promise.all below reports the error. Until then it must not count as unhandled.
+          deletion.catch(() => {})
+          toDelete.push(deletion)
         }
       } catch (error) {
-        if (error !== ERRORS.FILE_NOT_FOUND && error !== ERRORS.FILE_NO_LONGER_EXISTS) {
+        if (!isMissing(error)) {
           throw error
         }
       }

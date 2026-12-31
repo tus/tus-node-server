@@ -1,5 +1,126 @@
 # @tus/s3-store
 
+## 2.1.6
+
+### Patch Changes
+
+- 4438540: Do not report an upload as finished while its object is missing. If S3 stored all bytes but
+  completing the multipart upload failed, `HEAD` returned the full offset, so clients reported
+  success without an object. `HEAD` now completes such an upload first, and fails if that fails.
+  This needs the version of `@tus/server` that is released together with this one. As before,
+  `onUploadFinish` does not run for a `HEAD` request.
+  
+  A `PATCH` or `POST` also no longer fails if S3 completed the upload, but its answer was lost and
+  the retry of the AWS SDK found no multipart upload. It succeeds if the object has the parts of this
+  request, and `onUploadFinish` runs.
+- Updated dependencies [4438540]
+  - @tus/utils@0.7.8
+
+## 2.1.5
+
+### Patch Changes
+
+- 358e4e4: Accept a `PATCH` without data after the last byte of a finished upload. It answered 500,
+  which failed uploads of empty files from clients that always send a `PATCH`, such as
+  tus-java-client before 0.5.3. Like with the other stores, `onUploadFinish` and `POST_FINISH`
+  run again for such a request.
+
+## 2.1.4
+
+### Patch Changes
+
+- 9fbf6d3: Delete finished uploads from S3. `DELETE` answered 404 and left the object and its `.info`
+  behind, because S3 has no multipart upload to abort anymore. Set
+  `disableTerminationForFinishedUploads` if clients should not be able to delete finished
+  uploads. If S3 fails to delete something, another `DELETE` can now remove the rest.
+  
+  An upload that another request has finished is no longer deleted when a late request fails
+  to complete it on S3 servers such as MinIO.
+- Updated dependencies [9fbf6d3]
+  - @tus/utils@0.7.6
+
+## 2.1.3
+
+### Patch Changes
+
+- f00a5c7: Do not cache a declared upload length before it is saved to `.info`. If saving failed, the
+  upload could be finished without a length in `.info`, and every `HEAD` request after that
+  got a 500 response.
+- bf440fa: Fix an expired upload being reported as complete if `server.cleanUpExpiredUploads()` deleted it but could not remove it
+  from the cache. The cache is now also cleared before the multipart upload is aborted, so the next cleanup tries again.
+- 3095992: Do not report an upload as missing when S3 fails to return its `.info` object. A temporary
+  error, such as `SlowDown`, got a 404 response, after which clients give up on the upload and
+  forget its URL. Only a missing object gets a 404 response now, other errors get a 500
+  response.
+  
+  S3 answers `AccessDenied` instead of `NoSuchKey` for a missing object if the credentials do
+  not have the `s3:ListBucket` permission. Add it if requests for unknown uploads now get a
+  500 response.
+
+## 2.1.2
+
+### Patch Changes
+
+- ad4477e: Do not delete an upload that a request is still writing to in
+  `server.cleanUpExpiredUploads()`. The `PATCH` used to succeed and call `onUploadFinish`
+  although the upload was gone.
+  
+  - The server passes a function to `DataStore#deleteExpired` that runs a callback while
+    holding the lock of an upload. `@tus/file-store` and `@tus/s3-store` use it and check that
+    the upload is still unfinished before they delete it. Update the store and the server
+    together to get the fix. Other stores keep working and can ignore the argument.
+  - A request that is writing to an expired upload is asked to stop, like when another request
+    needs the lock. The upload is kept if it finishes within `lockDrainTimeout`.
+  - An upload that can not be locked in time is skipped until the next cleanup.
+  - `@tus/s3-store` no longer aborts an expired multipart upload if S3 could not delete its
+    `.info` or `.part` object. The upload could look finished after that.
+  - Cleaning up with `@tus/s3-store` now also needs the `s3:ListMultipartUploadParts`
+    permission, which uploading already needs.
+  - Uploads are still deleted without a lock if `options.locker` is a function.
+- Updated dependencies [ad4477e]
+  - @tus/utils@0.7.5
+
+## 2.1.1
+
+### Patch Changes
+
+- 956d68d: Reject a write when the request stream fails while the incomplete part is loading, instead of never responding. A chunked `PATCH` larger than the remaining upload length now gets a 413 response.
+- 7f95d32: Clean up when the stream fails while `StreamSplitter` starts or finishes a chunk.
+  
+  - `StreamSplitter` closes and removes a chunk file that opens after the stream was
+    destroyed. The file handle used to stay open until it was garbage collected, which is an
+    uncaught error on Node 26, and the file stayed on disk.
+  - `StreamSplitter` does not open a chunk file, and does not emit `chunkStarted` or
+    `chunkFinished`, once the stream is destroyed.
+  - `@tus/s3-store` gives back a part upload permit that is granted after the request stream
+    failed. The permit used to be lost, and an instance that lost all of them could not
+    upload another part.
+  - `@tus/s3-store` no longer releases the permit of a part that is still uploading when the
+    request stream fails.
+- 7f95d32: Keep late and failed S3 writes from corrupting a resumed upload. S3 cannot refuse a write
+  that arrives after its request lost the upload lock, and it completes an upload that has a
+  part number missing, so the store now checks for both itself.
+  
+  - The incomplete part is stored with the offset of its first byte (`tus-offset` user
+    metadata) and only counts while that is where the uploaded parts end. A stale one is
+    ignored and removed by the next write. Incomplete parts without the metadata count as
+    before.
+  - `write` rejects with `ERRORS.INVALID_OFFSET` (409), without writing, when the upload no
+    longer ends at the requested offset.
+  - The upload is completed with the parts the last write listed and uploaded instead of a
+    new listing. If S3 answers `InvalidPart` because a part was replaced, the upload is
+    removed so the client starts again.
+  - Parts count up to the first missing part number. A part can be missing when it failed
+    while a later part of the same request was stored. The parts after it are replaced by
+    empty parts before the next write, so the upload resumes from the missing part.
+  - A write that resumes from an incomplete part no longer deletes it first. It stays in S3
+    until the request has stored the data that replaces it, so a write that fails leaves the
+    offset where the client was told it is. The new incomplete part is stored once every
+    part of the request is. Incomplete parts without the metadata are deleted first, as
+    before.
+- Updated dependencies [7f95d32]
+  - @tus/utils@0.7.4
+
 ## 2.1.0
 
 ### Minor Changes

@@ -243,6 +243,59 @@ describe('FileStore', function () {
       })
     })
 
+    it('keeps an upload that finishes while cleanup waits for its lock', async function () {
+      const contents = Buffer.from('0123456789')
+      await this.datastore.create(expiredUpload('finishing'))
+
+      const deleted = await this.datastore.deleteExpired(
+        async (id: string, callback: () => Promise<void>) => {
+          await this.datastore.write(Readable.from(contents), id, 0)
+          await callback()
+        }
+      )
+
+      assert.equal(deleted, 0)
+      assert.equal((await this.datastore.getUpload('finishing')).offset, 10)
+      assert.deepEqual(await fsProm.readFile(path.join(storePath, 'finishing')), contents)
+    })
+
+    it('reports a failing lock without an unhandled rejection', async function () {
+      for (const id of ['first', 'second', 'third']) {
+        await this.datastore.create(expiredUpload(id))
+      }
+      const unhandled: unknown[] = []
+      const onUnhandled = (error: unknown) => unhandled.push(error)
+      process.prependListener('unhandledRejection', onUnhandled)
+
+      try {
+        const error = new Error('locker is unavailable')
+        await assert.rejects(
+          this.datastore.deleteExpired(() => Promise.reject(error)),
+          error
+        )
+        await new Promise((resolve) => setImmediate(resolve))
+        assert.deepEqual(unhandled, [])
+      } finally {
+        process.off('unhandledRejection', onUnhandled)
+      }
+    })
+
+    it('only deletes uploads it gets the lock for', async function () {
+      for (const id of ['locked', 'remaining']) {
+        await this.datastore.create(expiredUpload(id))
+      }
+
+      const deleted = await this.datastore.deleteExpired(
+        async (id: string, callback: () => Promise<void>) => {
+          if (id !== 'locked') await callback()
+        }
+      )
+
+      assert.equal(deleted, 1)
+      assert.equal((await this.datastore.getUpload('locked')).id, 'locked')
+      await assert.rejects(this.datastore.getUpload('remaining'), {status_code: 404})
+    })
+
     for (const lstatFails of [false, true]) {
       it(`rejects when removal fails and ${lstatFails ? 'the file check fails' : 'the file remains'}`, async function () {
         await this.datastore.create(expiredUpload('locked'))

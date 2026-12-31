@@ -108,7 +108,7 @@ export type ServerOptions = {
   onUploadCreate?: (
     req: Request,
     upload: Upload
-  ) => Promise<{metadata?: Upload['metadata']}>
+  ) => Promise<{metadata?: Upload['metadata']} | void>
 
   /**
    * `onUploadFinish` will be invoked after an upload is completed but before a response is returned to the client.
@@ -127,7 +127,7 @@ export type ServerOptions = {
     status_code?: number
     headers?: Record<string, string | number>
     body?: string
-  }>
+  } | void>
 
   /**
    * `onIncomingRequest` will be invoked when an incoming request is received.
@@ -151,7 +151,7 @@ export type ServerOptions = {
   ) =>
     | Promise<{status_code: number; body: string} | undefined>
     | {status_code: number; body: string}
-    | undefined
+    | void
 }
 
 export type RouteHandler = (req: Request) => Response | Promise<Response>

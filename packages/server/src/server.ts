@@ -8,6 +8,7 @@ import {
   HEADERS,
   REQUEST_METHODS,
   TUS_RESUMABLE,
+  TUS_VERSION,
 } from '@tus/utils'
 import debug from 'debug'
 import type {ServerRequest} from 'srvx'
@@ -150,6 +151,7 @@ export class Server extends EventEmitter {
   }
 
   private async handler(req: Request | ServerRequest) {
+    this.applyMethodOverride(req)
     const context = this.createContext()
     const headers = new Headers()
 
@@ -164,6 +166,11 @@ export class Server extends EventEmitter {
       node.req.once('error', () => {
         context.abort()
       })
+    } else if (req.signal?.aborted) {
+      context.abort()
+    } else {
+      // Other runtimes and web frameworks report a disconnect with the signal of the request.
+      req.signal?.addEventListener('abort', () => context.abort(), {once: true})
     }
 
     const onError = async (error: {
@@ -172,7 +179,17 @@ export class Server extends EventEmitter {
       message: string
     }) => {
       let status_code = error.status_code || ERRORS.UNKNOWN_ERROR.status_code
-      let body = error.body || `${ERRORS.UNKNOWN_ERROR.body}${error.message || ''}\n`
+      let body = error.body
+      if (!body) {
+        body = ERRORS.UNKNOWN_ERROR.body
+        if (error.status_code) {
+          body += `${error.message || ''}\n`
+        } else {
+          // Nobody chose this text for clients. It can contain paths or details about the
+          // storage account.
+          log('Unexpected error', error)
+        }
+      }
 
       if (this.options.onResponseError) {
         const errorMapping = await this.options.onResponseError(req, error as Error)
@@ -242,7 +259,24 @@ export class Server extends EventEmitter {
     }
 
     if (invalid_headers.length > 0) {
-      return this.write(context, headers, 400, `Invalid ${invalid_headers.join(' ')}\n`)
+      let status = 400
+      if (invalid_headers.includes('tus-resumable')) {
+        // If the version specified by the Client is not supported by the Server,
+        // it MUST respond with the 412 Precondition Failed status and MUST include
+        // the Tus-Version header into the response.
+        status = 412
+        headers.set('Tus-Version', TUS_VERSION.join(','))
+      } else if (invalid_headers.includes('content-type')) {
+        // All PATCH requests MUST use Content-Type: application/offset+octet-stream,
+        // otherwise the server SHOULD return a 415 Unsupported Media Type status.
+        status = 415
+      }
+      return this.write(
+        context,
+        headers,
+        status,
+        `Invalid ${invalid_headers.join(' ')}\n`
+      )
     }
 
     // Invoke the handler for the method requested
@@ -261,6 +295,37 @@ export class Server extends EventEmitter {
     }
 
     return this.write(context, headers, 404, 'Not found\n')
+  }
+
+  /**
+   * Clients whose environment does not support PATCH or DELETE requests, such as Java's
+   * HttpURLConnection, send the method in the X-HTTP-Method-Override header instead. The
+   * protocol requires servers to use it. This happens before anything reads the method or
+   * the body, so that hooks also see the method that is executed.
+   */
+  private applyMethodOverride(req: Request | ServerRequest) {
+    const method = req.headers.get('x-http-method-override')?.toUpperCase()
+    if (!method || method === req.method) return
+
+    // The request itself is changed instead of replaced by a new one. This leaves the body
+    // untouched and keeps everything that platforms and subclasses add to the request.
+    const setMethod = <T extends Request>(request: T): T => {
+      // Taken from the prototype, because Next.js wraps requests in a proxy whose `clone`
+      // calls the one of this object, which is replaced here.
+      const {clone} = Object.getPrototypeOf(request) as Request
+      return Object.defineProperties(request, {
+        // `method` is a getter without a setter, so it has to be redefined.
+        method: {value: method, configurable: true},
+        // Clones would otherwise have the original method again.
+        clone: {
+          value(this: Request) {
+            return setMethod(clone.call(this))
+          },
+          configurable: true,
+        },
+      })
+    }
+    setMethod(req as Request)
   }
 
   private getCorsOrigin(origin?: string | null): string | null {
@@ -309,12 +374,40 @@ export class Server extends EventEmitter {
     return http.createServer(this.handle.bind(this)).listen(...args)
   }
 
+  /**
+   * Deletes expired uploads and returns how many. Takes the lock of every expired upload,
+   * so a request that is still writing to it is asked to stop, like when another request
+   * needs the lock. An upload that finishes first, or that stays locked, is kept.
+   */
   cleanUpExpiredUploads(): Promise<number> {
     if (!this.datastore.hasExtension('expiration')) {
       throw ERRORS.UNSUPPORTED_EXPIRATION_EXTENSION
     }
 
-    return this.datastore.deleteExpired()
+    const {locker} = this.options
+    if (typeof locker === 'function') {
+      // The locker depends on a request, which cleanup does not have.
+      return this.datastore.deleteExpired()
+    }
+
+    return this.datastore.deleteExpired(async (id, callback) => {
+      const lock = (await locker).newLock(id)
+      try {
+        await lock.lock(new AbortController().signal, () => {})
+      } catch (error) {
+        if (error === ERRORS.ERR_LOCK_TIMEOUT) {
+          log(`cleanUpExpiredUploads: skipped ${id} because it is locked`)
+          return
+        }
+        throw error
+      }
+
+      try {
+        await callback()
+      } finally {
+        await lock.unlock()
+      }
+    })
   }
 
   protected createContext(): CancellationContext {

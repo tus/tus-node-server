@@ -66,6 +66,24 @@ describe('PatchHandler', () => {
     assert.equal(upload.size, size)
   })
 
+  it('should not pass needsCompletion to the hook once the upload is finished', async () => {
+    const spy = sinon.stub()
+    const handler = new PatchHandler(store, {
+      path,
+      onUploadFinish: spy,
+      locker: new MemoryLocker(),
+    })
+    req.headers.set('upload-offset', '4')
+    req.headers.set('content-type', 'application/offset+octet-stream')
+    store.getUpload.resolves(
+      new Upload({id: '1234', offset: 4, size: 4, needsCompletion: true})
+    )
+    store.write.resolves(4)
+
+    await handler.send(req, context)
+    assert.equal(spy.args[0][1].needsCompletion, false)
+  })
+
   describe('send()', () => {
     it('should 404 urls without a path', () => {
       req = new Request(`https://example.com${path}/`, {
@@ -117,6 +135,157 @@ describe('PatchHandler', () => {
       await handler.send(req, context)
 
       assert.equal(store.declareUploadLength.calledOnceWith('file', 10), true)
+    })
+
+    for (const {offset, length, body} of [
+      {offset: 4, length: 6, body: 10},
+      {offset: 0, length: 0, body: 1},
+    ]) {
+      it(`rejects a body exceeding the declared length ${length} at offset ${offset}`, async () => {
+        const request = new Request(`https://example.com${path}/file`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Length': String(body),
+            'Content-Type': 'application/offset+octet-stream',
+            'Upload-Offset': String(offset),
+            'Upload-Length': String(length),
+          },
+          duplex: 'half',
+          body: new ArrayBuffer(body),
+        })
+        store.hasExtension.withArgs('creation-defer-length').returns(true)
+        const upload = new Upload({id: 'file', offset})
+        store.getUpload.resolves(upload)
+
+        await assert.rejects(handler.send(request, context), {
+          status_code: 413,
+          body: "upload's size exceeded\n",
+        })
+        assert.equal(store.declareUploadLength.called, false)
+        assert.equal(store.write.called, false)
+        assert.equal(upload.size, undefined)
+      })
+    }
+
+    it('accepts a zero-length declaration with an empty body', async () => {
+      const request = new Request(`https://example.com${path}/file`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Length': '0',
+          'Content-Type': 'application/offset+octet-stream',
+          'Upload-Offset': '0',
+          'Upload-Length': '0',
+        },
+        duplex: 'half',
+        body: new ArrayBuffer(0),
+      })
+      store.hasExtension.withArgs('creation-defer-length').returns(true)
+      store.getUpload.resolves(new Upload({id: 'file', offset: 0}))
+      store.write.resolves(0)
+
+      const response = await handler.send(request, context)
+      assert.equal(response.status, 204)
+      assert.equal(store.declareUploadLength.calledOnceWith('file', 0), true)
+    })
+
+    it('does not declare the current offset as length if the request stops before its end', async () => {
+      const req = new Request(`https://example.com${path}/1234`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/offset+octet-stream',
+          'Upload-Offset': '5',
+          'Upload-Length': '5',
+        },
+        duplex: 'half',
+        body: new ReadableStream(
+          {
+            pull() {
+              context.abort()
+              return new Promise(() => {})
+            },
+          },
+          // Only pull once the handler reads the body.
+          {highWaterMark: 0}
+        ),
+      })
+      store.hasExtension.withArgs('creation-defer-length').returns(true)
+      store.getUpload.resolves(new Upload({id: '1234', offset: 5}))
+
+      await assert.rejects(() => handler.send(req, context), {status_code: 400})
+      assert.equal(store.declareUploadLength.called, false)
+      assert.equal(store.write.called, false)
+    })
+
+    describe('when the declared length is the current offset', () => {
+      const request = (chunks: string[], headers = {}) =>
+        new Request(`https://example.com${path}/1234`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/offset+octet-stream',
+            'Upload-Offset': '5',
+            'Upload-Length': '5',
+            ...headers,
+          },
+          duplex: 'half',
+          body: ReadableStream.from(chunks.map((chunk) => Buffer.from(chunk))),
+        } as RequestInit)
+
+      beforeEach(() => {
+        store.hasExtension.withArgs('creation-defer-length').returns(true)
+        store.getUpload.resolves(new Upload({id: '1234', offset: 5}))
+        store.write.resolves(5)
+      })
+
+      it('finishes the upload if it is cancelled after the end of the request', async () => {
+        const onUploadFinish = sinon.stub().resolves()
+        const handler = new PatchHandler(store, {
+          path,
+          onUploadFinish,
+          locker: new MemoryLocker(),
+        })
+        store.declareUploadLength.callsFake(async () => context.abort())
+
+        const res = await handler.send(request(['']), context)
+        assert.equal(res.status, 204)
+        assert.equal(store.write.callCount, 1)
+        assert.equal(onUploadFinish.callCount, 1)
+      })
+
+      it('finishes the upload if it is cancelled right after the end of the request', async () => {
+        const req = new Request(`https://example.com${path}/1234`, {
+          method: 'PATCH',
+          headers: request([]).headers,
+          duplex: 'half',
+          body: new ReadableStream(
+            {
+              async pull(controller) {
+                await new Promise(setImmediate)
+                controller.close()
+                context.abort()
+              },
+            },
+            {highWaterMark: 0}
+          ),
+        } as RequestInit)
+        const res = await handler.send(req, context)
+        assert.equal(res.status, 204)
+        assert.equal(store.declareUploadLength.calledOnceWith('1234', 5), true)
+      })
+
+      it('rejects text chunks', async () => {
+        const req = request([])
+        const body = ReadableStream.from(['', 'AB'])
+        Object.defineProperty(req, 'body', {value: body})
+        await assert.rejects(() => handler.send(req, context), {status_code: 413})
+        assert.equal(store.declareUploadLength.called, false)
+      })
+
+      it('rejects data if the Content-Length is invalid', async () => {
+        const req = request(['AB'], {'Content-Length': 'unknown'})
+        await assert.rejects(() => handler.send(req, context), {status_code: 413})
+        assert.equal(store.declareUploadLength.called, false)
+        assert.equal(store.write.called, false)
+      })
     })
 
     it('should 400 if upload-length is already set', () => {

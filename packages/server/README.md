@@ -190,6 +190,20 @@ returned to the client
 
 This can be used to implement post-processing validation.
 
+This function can run more than once for the same upload, also at the same time, so make it
+idempotent. A `PATCH` request without data at the end of a finished upload runs it again,
+for example when a client did not get the last response. This is also the only way to run it
+again after it failed, until the upload expires. Do not rely on clients for that: many send
+a `HEAD` request first, see that all data was received, and consider the upload done.
+If your app must not miss an upload, also check for finished uploads in another way.
+
+With `@tus/s3-store`, that `HEAD` request also finishes the upload if S3 failed to do so before.
+It then runs this function, so `req` can be a `HEAD` request. The `status_code` and `headers` you
+return are used, but not the `body`, because responses to `HEAD` requests have none, and not
+headers that the server has set itself. If this function fails then, the `HEAD` request fails
+too, but the next one does not run it again. `tus-js-client` may then send the whole file again
+as a new upload with another ID.
+
 #### `options.onIncomingRequest`
 
 `onIncomingRequest` is a middleware function invoked before the built-in handlers
@@ -207,6 +221,10 @@ request will be aborted with the provided `body` and `status_code` (or their fal
 server. you use this function to map custom errors to tus errors or for custom
 observability.
 (`(req: Request, err: Error) => Promise<{status_code: number; body: string} | void>`)
+
+The message of an error without `status_code` and `body` is not sent to the client, because it
+can contain internal details, such as paths or the name of a storage account. Use this function
+to log such errors, or run the server with `DEBUG=tus-node-server`.
 
 #### `server.handle(req: http.IncomingMessage, res: http.ServerResponse)`
 
@@ -258,6 +276,14 @@ Start the tus server. Supported arguments are the same as
 Clean up expired uploads. Your chosen datastore must support the [expiration][] extension
 for this to work.
 
+Every expired upload is locked with [`options.locker`](#optionslocker) before it is deleted.
+A request that is still writing to it gets `options.lockDrainTimeout` milliseconds (3000 by
+default) to finish. If it does, the upload is kept. An upload that can not be locked in time
+is skipped until the next cleanup.
+
+If `options.locker` is a function, uploads are deleted without a lock because there is no
+request to call it with. Only clean up while no uploads are running in that case.
+
 ### `EVENTS`
 
 Events to subscribe to (`Object<string>`).
@@ -301,6 +327,9 @@ import {EVENTS} from '@tus/server'
 // ...
 server.on(EVENTS.POST_FINISH, (req, res, upload => {})
 ```
+
+Like [`onUploadFinish`](#optionsonuploadfinish), it can be called more than once for the same
+upload. It is not called when `onUploadFinish` throws.
 
 #### `POST_TERMINATE`
 
@@ -421,8 +450,8 @@ const tusServer = new Server({
 const server = http.createServer((req, res) => {
   const urlPath = url.parse(req.url).pathname;
 
-  // handle any requests with the `/files/*` pattern
-  if (/^\/files\/.+/.test(urlPath.toLowerCase())) {
+  // handle requests to `/files` (creates an upload) and `/files/*`
+  if (/^\/files(\/|$)/.test(urlPath)) {
     return tusServer.handle(req, res);
   }
 
@@ -526,12 +555,14 @@ const server = new Server({
   datastore: new FileStore({ directory: "./files" }),
 });
 
-export const GET = server.handleWeb;
-export const POST = server.handleWeb;
-export const PATCH = server.handleWeb;
-export const DELETE = server.handleWeb;
-export const OPTIONS = server.handleWeb;
-export const HEAD = server.handleWeb;
+const handler = server.handleWeb.bind(server);
+
+export const GET = handler;
+export const POST = handler;
+export const PATCH = handler;
+export const DELETE = handler;
+export const OPTIONS = handler;
+export const HEAD = handler;
 ```
 
 ### Example: integrate tus into Elysia
@@ -588,7 +619,7 @@ import { Server } from "@tus/server";
 const server = new Server({
   // ..
   async onIncomingRequest(req) {
-    const token = req.headers.authorization;
+    const token = req.headers.get("authorization")?.replace(/^Bearer +/i, "");
 
     if (!token) {
       throw { status_code: 401, body: "Unauthorized" };

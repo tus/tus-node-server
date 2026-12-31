@@ -96,7 +96,7 @@ export class PostHandler extends BaseHandler {
     if (this.options.onUploadCreate) {
       try {
         const patch = await this.options.onUploadCreate(req, upload)
-        if (patch.metadata) {
+        if (patch?.metadata) {
           upload.metadata = patch.metadata
         }
       } catch (error) {
@@ -147,9 +147,9 @@ export class PostHandler extends BaseHandler {
     if (isFinal && this.options.onUploadFinish) {
       try {
         const patch = await this.options.onUploadFinish(req, upload)
-        if (patch.status_code) responseData.status = patch.status_code
-        if (patch.body) responseData.body = patch.body
-        if (patch.headers)
+        if (patch?.status_code) responseData.status = patch.status_code
+        if (patch?.body) responseData.body = patch.body
+        if (patch?.headers)
           responseData.headers = Object.assign(responseData.headers, patch.headers)
       } catch (error) {
         log(`onUploadFinish: ${error.body}`)
@@ -159,7 +159,9 @@ export class PostHandler extends BaseHandler {
 
     // The Upload-Expires response header indicates the time after which the unfinished upload expires.
     // If expiration is known at creation time, Upload-Expires header MUST be included in the response
+    // A finished upload does not expire, and `onUploadFinish` may have moved its file away.
     if (
+      !isFinal &&
       this.store.hasExtension('expiration') &&
       this.store.getExpiration() > 0 &&
       upload.creation_date

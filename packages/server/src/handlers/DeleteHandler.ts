@@ -21,7 +21,9 @@ export class DeleteHandler extends BaseHandler {
         }
       }
 
-      await this.store.remove(id)
+      await this.store.remove(id, {
+        keepFinished: this.options.disableTerminationForFinishedUploads,
+      })
     } finally {
       await lock.unlock()
     }
