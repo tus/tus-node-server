@@ -185,6 +185,9 @@ export class FakeGCS {
       return
     }
     if (result.status === 200 && url.searchParams.get('alt') === 'media') {
+      res.once('close', () => {
+        if (!res.writableFinished) this.operations.push(`closed ${name}`)
+      })
       res.end(this.objects.get(name)?.data)
       return
     }

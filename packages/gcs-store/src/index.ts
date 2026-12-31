@@ -26,9 +26,14 @@ async function isStored(file: File, write_id: string) {
  * Yields the data of a file, and retries failed requests itself. When the SDK retries a download,
  * it destroys a stream that it still needs. This causes an unhandled rejection, which stops the
  * process. The same happens if its stream is destroyed before the response arrives.
+ *
+ * If a download is stopped, the SDK destroys its HTTP agent, which cuts off all other downloads.
+ * Without `forever`, it does not use its own agent, and we close the connection ourselves.
  */
 async function* readFile(file: File, signal: AbortSignal) {
-  file.interceptors.push({request: (options) => ({uri: '', ...options, maxRetries: 0})})
+  file.interceptors.push({
+    request: (options) => ({uri: '', ...options, maxRetries: 0, forever: false}),
+  })
   const {retryOptions} = file.storage
   // The SDK sets the defaults of these options, but their types don't say so.
   const {
@@ -46,7 +51,9 @@ async function* readFile(file: File, signal: AbortSignal) {
     const source = file.createReadStream()
     let hasData = false
     const stop = () => source.destroy()
-    source.once('response', () => {
+    source.once('response', (response: stream.Readable) => {
+      // The response is a stream to which the HTTP client pipes the message of the server.
+      response.once('unpipe', (message: http.IncomingMessage) => message.destroy())
       signal.addEventListener('abort', stop)
       // The SDK only starts to use the source after this event.
       if (signal.aborted) setImmediate(stop)
@@ -64,8 +71,9 @@ async function* readFile(file: File, signal: AbortSignal) {
         retries >= maxRetries ||
         Date.now() >= deadline ||
         hasData
-      )
+      ) {
         throw error
+      }
       // Like the SDK, always retry if there was no response at all.
       if (error.name !== 'FetchError' && !retryOptions.retryableErrorFn?.(error)) {
         throw error

@@ -1,4 +1,5 @@
 import {strict as assert} from 'node:assert'
+import {once} from 'node:events'
 import {Readable} from 'node:stream'
 import {buffer} from 'node:stream/consumers'
 import {setTimeout} from 'node:timers/promises'
@@ -310,6 +311,31 @@ describe('GCSStore writes', () => {
     assert.ok(count > 1 && count < 20, `${count} requests`)
   })
 
+  for (const early of [true, false]) {
+    it(`only closes its own connection if the reader stops ${early ? 'early' : 'halfway'}`, async () => {
+      // More than the buffers of the sockets and streams.
+      const data = Buffer.alloc(20_000_000, 'data')
+      gcs.put('stopped', {data})
+      gcs.put('other', {data})
+      const other = store.read('other')
+      await once(other, 'readable')
+
+      const {reached, release} = holdBack('get')
+      const stopped = store.read('stopped')
+      stopped.once('readable', () => stopped.read())
+      await reached
+      if (early) stopped.destroy()
+      release()
+      if (!early) {
+        await once(stopped, 'readable')
+        stopped.destroy()
+      }
+      // The test times out if the connection stays open.
+      while (!gcs.operations.includes('closed stopped')) await setTimeout(10)
+      assert.ok((await buffer(other)).equals(data))
+    })
+  }
+
   it('closes a download if the reader stopped before the response', async () => {
     await write('01234', 0)
     const {reached, release} = holdBack('get', 'stall')
@@ -318,9 +344,8 @@ describe('GCSStore writes', () => {
       await reached
       readable.destroy()
       release()
-      await setTimeout(200)
+      while (!gcs.operations.includes('closed id')) await setTimeout(10)
     })
-    assert.ok(gcs.operations.includes('closed id'))
   })
 
   it('survives a reader that stops before the response arrives', async () => {
