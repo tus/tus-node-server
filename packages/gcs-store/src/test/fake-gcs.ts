@@ -179,6 +179,10 @@ export class FakeGCS {
       res.destroy()
       return
     }
+    if (result.status === 200 && url.searchParams.get('alt') === 'media') {
+      res.end(this.objects.get(name)?.data)
+      return
+    }
     if (result.location) res.setHeader('Location', result.location)
     res.writeHead(result.status, {'Content-Type': 'application/json'})
     res.end(

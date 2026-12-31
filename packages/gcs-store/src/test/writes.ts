@@ -1,5 +1,6 @@
 import {strict as assert} from 'node:assert'
 import {Readable} from 'node:stream'
+import {buffer} from 'node:stream/consumers'
 import {setTimeout} from 'node:timers/promises'
 
 import type {Bucket} from '@google-cloud/storage'
@@ -44,6 +45,20 @@ describe('GCSStore writes', () => {
       return released
     }
     return {reached, release}
+  }
+
+  /** An unhandled rejection stops the process, but Mocha does not report it here. */
+  const assertNothingUnhandled = async (run: () => Promise<void>) => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => unhandled.push(reason)
+    process.prependListener('unhandledRejection', onUnhandled)
+    try {
+      await run()
+      await setTimeout(10)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+    assert.deepEqual(unhandled, [])
   }
 
   beforeEach(async () => {
@@ -208,5 +223,36 @@ describe('GCSStore writes', () => {
   it('does not find objects that are not uploads', async () => {
     gcs.put('other', {data: Buffer.from('data')})
     await assert.rejects(store.getUpload('other'), ERRORS.FILE_NOT_FOUND)
+  })
+
+  for (const [fault, failures, requests] of [
+    [503, 1, 2],
+    ['lose', 1, 2],
+    [503, Number.POSITIVE_INFINITY, 4],
+    [403, 1, 1],
+  ] as const) {
+    it(`reads an upload if ${failures} requests fail (${fault})`, async () => {
+      await write('01234', 0)
+      let count = 0
+      gcs.onOperation = () => (++count <= failures ? fault : undefined)
+      await assertNothingUnhandled(async () => {
+        const data = buffer(store.read('id'))
+        if (requests > failures) assert.equal((await data).toString(), '01234')
+        else await assert.rejects(data, {code: fault})
+      })
+      assert.equal(count, requests)
+    })
+  }
+
+  it('survives a reader that stops before the response arrives', async () => {
+    await write('01234', 0)
+    const {reached, release} = holdBack('get')
+    await assertNothingUnhandled(async () => {
+      const readable = store.read('id').resume()
+      await reached
+      readable.destroy()
+      release()
+      await setTimeout(100)
+    })
   })
 })

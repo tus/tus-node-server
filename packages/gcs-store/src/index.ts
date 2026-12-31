@@ -21,6 +21,66 @@ async function isStored(file: File, write_id: string) {
   }
 }
 
+/**
+ * Like `file.createReadStream()`, but retries failed requests itself. When the SDK retries a
+ * response such as a 503, it destroys a stream that is still needed for that response. This
+ * causes an unhandled rejection, which stops the process.
+ */
+function createReadStream(file: File) {
+  const {requestStream} = file
+  file.requestStream = (options) => {
+    // The SDK sets the defaults of all these options, but their types don't say so.
+    const {
+      autoRetry,
+      maxRetries = 3,
+      retryDelayMultiplier = 2,
+      maxRetryDelay = 64,
+      totalTimeout = 600,
+      retryableErrorFn,
+    } = file.storage.retryOptions
+    const result = new stream.PassThrough()
+    const deadline = Date.now() + totalTimeout * 1000
+    let retries = 0
+
+    const retry = () => {
+      const remaining = deadline - Date.now()
+      if (autoRetry === false || retries >= maxRetries || remaining <= 0) return false
+      const delay = retryDelayMultiplier ** ++retries + Math.random()
+      setTimeout(send, Math.min(Math.min(delay, maxRetryDelay) * 1000, remaining))
+      return true
+    }
+    const send = () => {
+      if (readable.destroyed) return
+      let hasResponse = false
+      let isRetried = false
+      requestStream
+        .call(file, {...options, maxRetries: 0})
+        .on('error', (error) => {
+          // Other errors, such as a failed authentication, are not retried by the SDK either.
+          if (!hasResponse && error.name === 'FetchError') isRetried ||= retry()
+          if (!isRetried) result.destroy(error)
+        })
+        .on('response', (response) => {
+          hasResponse = true
+          const {statusCode: code, statusMessage} = response
+          if (code < 200 || code > 299) {
+            const error = Object.assign(new Error(statusMessage), {code})
+            isRetried = Boolean(retryableErrorFn?.(error)) && retry()
+          }
+          // The SDK can not handle a response either if nobody reads the stream anymore.
+          if (!isRetried && !readable.destroyed) result.emit('response', response)
+        })
+        .resume()
+    }
+    send()
+    // `createReadStream` only uses the events of this stream.
+    return result as unknown as ReturnType<File['requestStream']>
+  }
+
+  const readable = file.createReadStream()
+  return readable
+}
+
 export class GCSStore extends DataStore {
   bucket: Bucket
 
@@ -70,7 +130,7 @@ export class GCSStore extends DataStore {
   }
 
   read(file_id: string) {
-    return this.bucket.file(file_id).createReadStream()
+    return createReadStream(this.bucket.file(file_id))
   }
 
   /**
