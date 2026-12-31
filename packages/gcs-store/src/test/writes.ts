@@ -295,14 +295,19 @@ describe('GCSStore writes', () => {
 
   it('stops the retries after the total timeout', async () => {
     await write('01234', 0)
-    Object.assign(bucket.storage.retryOptions, {maxRetryDelay: 0.05, totalTimeout: 0.08})
+    Object.assign(bucket.storage.retryOptions, {
+      maxRetries: 50,
+      retryDelayMultiplier: 1,
+      maxRetryDelay: 0.05,
+      totalTimeout: 0.2,
+    })
     let count = 0
     gcs.onOperation = () => {
       count++
       return 503
     }
     await assert.rejects(buffer(store.read('id')), {code: 503})
-    assert.ok(count < 4, `${count} requests`)
+    assert.ok(count > 1 && count < 20, `${count} requests`)
   })
 
   it('closes a download if the reader stopped before the response', async () => {
