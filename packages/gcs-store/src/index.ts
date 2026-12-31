@@ -30,14 +30,11 @@ async function isStored(file: File, write_id: string) {
 async function* readFile(file: File, signal: AbortSignal) {
   file.interceptors.push({request: (options) => ({uri: '', ...options, maxRetries: 0})})
   const {retryOptions} = file.storage
-  // The SDK sets the defaults of these options, but their types don't say so. It also changes
-  // `autoRetry` for a moment during some other requests.
-  const {
-    autoRetry = true,
-    maxRetries = 3,
-    retryDelayMultiplier = 2,
-    maxRetryDelay = 64,
-  } = retryOptions
+  // The SDK sets the defaults of these options, but their types don't say so.
+  const {maxRetries = 3, retryDelayMultiplier = 2, maxRetryDelay = 64} = retryOptions
+  // The SDK also sets `autoRetry` to false for a moment during some other requests.
+  const isRetryOff = () => retryOptions.autoRetry === false
+  const wasRetryOff = isRetryOff()
 
   for (let retries = 0; !signal.aborted; retries++) {
     const source = file.createReadStream()
@@ -52,7 +49,7 @@ async function* readFile(file: File, signal: AbortSignal) {
       return
       // biome-ignore lint/suspicious/noExplicitAny: errors of the SDK have a code
     } catch (error: any) {
-      if (!autoRetry || retries >= maxRetries || hasData) throw error
+      if ((wasRetryOff && isRetryOff()) || retries >= maxRetries || hasData) throw error
       // Like the SDK, always retry if there was no response at all.
       if (error.name !== 'FetchError' && !retryOptions.retryableErrorFn?.(error)) {
         throw error

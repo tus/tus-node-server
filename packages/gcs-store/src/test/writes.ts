@@ -244,6 +244,23 @@ describe('GCSStore writes', () => {
     })
   }
 
+  it('only retries a download if the SDK may retry', async () => {
+    await write('01234', 0)
+    const {retryOptions} = bucket.storage
+    const read = async (after?: boolean) => {
+      retryOptions.autoRetry = false
+      let count = 0
+      gcs.onOperation = () => {
+        retryOptions.autoRetry = after
+        return ++count === 1 ? 503 : undefined
+      }
+      return buffer(store.read('id'))
+    }
+    await assert.rejects(read(false), {code: 503})
+    // The SDK only turned it off for a moment.
+    assert.equal((await read(true)).toString(), '01234')
+  })
+
   it('only starts to read when the data is needed', async () => {
     await write('01234', 0)
     let count = 0
@@ -264,7 +281,10 @@ describe('GCSStore writes', () => {
       count++
       return 503
     }
-    bucket.storage.retryOptions.maxRetryDelay = 0.1
+    Object.assign(bucket.storage.retryOptions, {
+      retryDelayMultiplier: 0.1,
+      maxRetryDelay: 0.1,
+    })
     const readable = store.read('id').resume()
     while (!count) await setTimeout(1)
     await setTimeout(20)
