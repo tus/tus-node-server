@@ -12,8 +12,8 @@ type StoredObject = {
   metadata?: Record<string, string>
 }
 export type Operation = 'get' | 'update' | 'delete' | 'start' | 'upload' | 'compose'
-/** `lose` does the operation but closes the connection instead of responding. */
-type Fault = 'lose' | number | undefined
+/** `lose` does the operation but closes the connection instead of responding, `stall` only sends the headers. */
+type Fault = 'lose' | 'stall' | number | undefined
 
 /** The few calls of the GCS JSON API that the store uses, with faults on the wire. */
 export class FakeGCS {
@@ -177,6 +177,23 @@ export class FakeGCS {
 
     if (fault === 'lose') {
       res.destroy()
+      return
+    }
+    if (fault === 'stall') {
+      res.once('close', () => this.operations.push(`closed ${name}`))
+      res.flushHeaders()
+      return
+    }
+    if (result.status === 200 && url.searchParams.get('alt') === 'media') {
+      // Node.js 20 also emits `finish` if the client closed the connection.
+      let isFinished = false
+      res.once('finish', () => {
+        isFinished = !req.socket.destroyed
+      })
+      res.once('close', () => {
+        if (!isFinished) this.operations.push(`closed ${name}`)
+      })
+      res.end(this.objects.get(name)?.data)
       return
     }
     if (result.location) res.setHeader('Location', result.location)

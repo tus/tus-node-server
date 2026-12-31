@@ -1,6 +1,7 @@
 import type {Bucket, CreateWriteStreamOptions, File} from '@google-cloud/storage'
 import {randomUUID} from 'node:crypto'
 import stream from 'node:stream'
+import {setTimeout} from 'node:timers/promises'
 import type http from 'node:http'
 import debug from 'debug'
 
@@ -18,6 +19,75 @@ async function isStored(file: File, write_id: string) {
   } catch (error) {
     log(error)
     return false
+  }
+}
+
+/**
+ * Yields the data of a file, and retries failed requests itself. When the SDK retries a download,
+ * it destroys a stream that it still needs. This causes an unhandled rejection, which stops the
+ * process. The same happens if its stream is destroyed before the response arrives.
+ *
+ * If a download is stopped, the SDK destroys its HTTP agent, which cuts off all other downloads.
+ * Without `forever`, it does not use its own agent, and we close the connection ourselves.
+ */
+async function* readFile(file: File, signal: AbortSignal) {
+  file.interceptors.push({
+    request: (options) => ({uri: '', ...options, maxRetries: 0, forever: false}),
+  })
+  const {retryOptions} = file.storage
+  // The SDK sets the defaults of these options, but their types don't say so.
+  const {
+    maxRetries = 3,
+    retryDelayMultiplier = 2,
+    maxRetryDelay = 64,
+    totalTimeout = 600,
+  } = retryOptions
+  const deadline = Date.now() + totalTimeout * 1000
+  // The SDK also sets `autoRetry` to false for a moment during some other requests.
+  const isRetryOff = () => retryOptions.autoRetry === false
+  const wasRetryOff = isRetryOff()
+
+  for (let retries = 0; !signal.aborted; retries++) {
+    const source = file.createReadStream()
+    let hasData = false
+    const stop = () => source.destroy()
+    source.once('response', (response: stream.Readable) => {
+      // The response is a stream to which the HTTP client pipes the message of the server.
+      response.once('unpipe', (message: http.IncomingMessage) => message.destroy())
+      signal.addEventListener('abort', stop)
+      // The SDK only starts to use the source after this event.
+      if (signal.aborted) setImmediate(stop)
+    })
+    try {
+      for await (const chunk of source) {
+        hasData = true
+        yield chunk
+      }
+      return
+      // biome-ignore lint/suspicious/noExplicitAny: errors of the SDK have a code
+    } catch (error: any) {
+      if (
+        (wasRetryOff && isRetryOff()) ||
+        retries >= maxRetries ||
+        Date.now() >= deadline ||
+        hasData
+      ) {
+        throw error
+      }
+      // Like the SDK, always retry if there was no response at all.
+      if (error.name !== 'FetchError' && !retryOptions.retryableErrorFn?.(error)) {
+        throw error
+      }
+      log(error)
+      const delay = retryDelayMultiplier ** (retries + 1) + Math.random()
+      await setTimeout(
+        Math.min(delay * 1000, maxRetryDelay * 1000, deadline - Date.now()),
+        undefined,
+        {signal}
+      )
+    } finally {
+      signal.removeEventListener('abort', stop)
+    }
   }
 }
 
@@ -70,7 +140,18 @@ export class GCSStore extends DataStore {
   }
 
   read(file_id: string) {
-    return this.bucket.file(file_id).createReadStream()
+    const abort = new AbortController()
+    const file = this.bucket.file(file_id)
+    const readable = stream.Readable.from(readFile(file, abort.signal), {
+      objectMode: false,
+    })
+    // By default, this waits until the generator yields again.
+    const {_destroy} = readable
+    readable._destroy = (error, callback) => {
+      abort.abort()
+      _destroy.call(readable, error, callback)
+    }
+    return readable
   }
 
   /**

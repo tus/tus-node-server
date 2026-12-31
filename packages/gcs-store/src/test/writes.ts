@@ -1,5 +1,7 @@
 import {strict as assert} from 'node:assert'
+import {once} from 'node:events'
 import {Readable} from 'node:stream'
+import {buffer} from 'node:stream/consumers'
 import {setTimeout} from 'node:timers/promises'
 
 import type {Bucket} from '@google-cloud/storage'
@@ -27,11 +29,11 @@ describe('GCSStore writes', () => {
     }
   }
   /** Hold back the first operation of this type until the returned function is called. */
-  const holdBack = (operation: Operation) => {
+  const holdBack = (operation: Operation, fault?: 'stall') => {
     let release = () => {}
     let reach = () => {}
-    const released = new Promise<undefined>((resolve) => {
-      release = () => resolve(undefined)
+    const released = new Promise<typeof fault>((resolve) => {
+      release = () => resolve(fault)
     })
     const reached = new Promise<void>((resolve) => {
       reach = resolve
@@ -44,6 +46,20 @@ describe('GCSStore writes', () => {
       return released
     }
     return {reached, release}
+  }
+
+  /** An unhandled rejection stops the process, but Mocha does not report it here. */
+  const assertNothingUnhandled = async (run: () => Promise<void>) => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => unhandled.push(reason)
+    process.prependListener('unhandledRejection', onUnhandled)
+    try {
+      await run()
+      await setTimeout(10)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+    assert.deepEqual(unhandled, [])
   }
 
   beforeEach(async () => {
@@ -208,5 +224,139 @@ describe('GCSStore writes', () => {
   it('does not find objects that are not uploads', async () => {
     gcs.put('other', {data: Buffer.from('data')})
     await assert.rejects(store.getUpload('other'), ERRORS.FILE_NOT_FOUND)
+  })
+
+  for (const [fault, failures, requests] of [
+    [503, 1, 2],
+    ['lose', 1, 2],
+    [503, Number.POSITIVE_INFINITY, 4],
+    [403, 1, 1],
+  ] as const) {
+    it(`reads an upload if ${failures} requests fail (${fault})`, async () => {
+      await write('01234', 0)
+      let count = 0
+      gcs.onOperation = () => (++count <= failures ? fault : undefined)
+      await assertNothingUnhandled(async () => {
+        const data = buffer(store.read('id'))
+        if (requests > failures) assert.equal((await data).toString(), '01234')
+        else await assert.rejects(data, {code: fault})
+      })
+      assert.equal(count, requests)
+    })
+  }
+
+  it('only retries a download if the SDK may retry', async () => {
+    await write('01234', 0)
+    const {retryOptions} = bucket.storage
+    const read = async (after?: boolean) => {
+      retryOptions.autoRetry = false
+      let count = 0
+      gcs.onOperation = () => {
+        retryOptions.autoRetry = after
+        return ++count === 1 ? 503 : undefined
+      }
+      return buffer(store.read('id'))
+    }
+    await assert.rejects(read(false), {code: 503})
+    // The SDK only turned it off for a moment.
+    assert.equal((await read(true)).toString(), '01234')
+  })
+
+  it('only starts to read when the data is needed', async () => {
+    await write('01234', 0)
+    let count = 0
+    gcs.onOperation = () => {
+      count++
+      return undefined
+    }
+    const readable = store.read('id')
+    await setTimeout(50)
+    assert.equal(count, 0)
+    assert.equal((await buffer(readable)).toString(), '01234')
+  })
+
+  it('stops the retries if nobody reads anymore', async () => {
+    await write('01234', 0)
+    let count = 0
+    gcs.onOperation = () => {
+      count++
+      return 503
+    }
+    Object.assign(bucket.storage.retryOptions, {
+      retryDelayMultiplier: 0.1,
+      maxRetryDelay: 0.1,
+    })
+    const readable = store.read('id').resume()
+    while (!count) await setTimeout(1)
+    await setTimeout(20)
+    readable.destroy()
+    await setTimeout(300)
+    assert.equal(count, 1)
+  })
+
+  it('stops the retries after the total timeout', async () => {
+    await write('01234', 0)
+    Object.assign(bucket.storage.retryOptions, {
+      maxRetries: 50,
+      retryDelayMultiplier: 1,
+      maxRetryDelay: 0.05,
+      totalTimeout: 0.2,
+    })
+    let count = 0
+    gcs.onOperation = () => {
+      count++
+      return 503
+    }
+    await assert.rejects(buffer(store.read('id')), {code: 503})
+    assert.ok(count > 1 && count < 20, `${count} requests`)
+  })
+
+  for (const early of [true, false]) {
+    it(`only closes its own connection if the reader stops ${early ? 'early' : 'halfway'}`, async () => {
+      // More than the buffers of the sockets and streams.
+      const data = Buffer.alloc(20_000_000, 'data')
+      gcs.put('stopped', {data})
+      gcs.put('other', {data})
+      const other = store.read('other')
+      await once(other, 'readable')
+
+      const {reached, release} = holdBack('get')
+      const stopped = store.read('stopped')
+      stopped.once('readable', () => stopped.read())
+      await reached
+      if (early) stopped.destroy()
+      release()
+      if (!early) {
+        await once(stopped, 'readable')
+        stopped.destroy()
+      }
+      // The test times out if the connection stays open.
+      while (!gcs.operations.includes('closed stopped')) await setTimeout(10)
+      assert.ok((await buffer(other)).equals(data))
+    })
+  }
+
+  it('closes a download if the reader stopped before the response', async () => {
+    await write('01234', 0)
+    const {reached, release} = holdBack('get', 'stall')
+    await assertNothingUnhandled(async () => {
+      const readable = store.read('id').resume()
+      await reached
+      readable.destroy()
+      release()
+      while (!gcs.operations.includes('closed id')) await setTimeout(10)
+    })
+  })
+
+  it('survives a reader that stops before the response arrives', async () => {
+    await write('01234', 0)
+    const {reached, release} = holdBack('get')
+    await assertNothingUnhandled(async () => {
+      const readable = store.read('id').resume()
+      await reached
+      readable.destroy()
+      release()
+      await setTimeout(100)
+    })
   })
 })
