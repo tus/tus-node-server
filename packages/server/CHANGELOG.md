@@ -1,5 +1,11 @@
 # @tus/server
 
+## 2.4.17
+
+### Patch Changes
+
+- 941f6cd: Fix missing `Location` and other response headers in Next.js Pages API routes with compression enabled
+
 ## 2.4.16
 
 ### Patch Changes
