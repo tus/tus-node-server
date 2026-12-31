@@ -1,5 +1,11 @@
 # @tus/gcs-store
 
+## 2.0.4
+
+### Patch Changes
+
+- 0c5343c: Fix a crash of the process when Google Cloud Storage answers a download with a temporary error, such as a 503. Also keep all other downloads running when a client stops a download
+
 ## 2.0.3
 
 ### Patch Changes
