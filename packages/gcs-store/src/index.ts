@@ -29,14 +29,21 @@ async function isStored(file: File, write_id: string) {
  */
 async function* readFile(file: File, signal: AbortSignal) {
   file.interceptors.push({request: (options) => ({uri: '', ...options, maxRetries: 0})})
-  // The SDK sets the defaults of these options, but their types don't say so.
   const {retryOptions} = file.storage
-  const {maxRetries = 3, retryDelayMultiplier = 2, maxRetryDelay = 64} = retryOptions
+  // The SDK sets the defaults of these options, but their types don't say so. It also changes
+  // `autoRetry` for a moment during some other requests.
+  const {
+    autoRetry = true,
+    maxRetries = 3,
+    retryDelayMultiplier = 2,
+    maxRetryDelay = 64,
+  } = retryOptions
 
   for (let retries = 0; !signal.aborted; retries++) {
     const source = file.createReadStream()
     let hasData = false
-    signal.addEventListener('abort', () => hasData && source.destroy(), {once: true})
+    const stop = () => source.destroy()
+    source.once('response', () => signal.addEventListener('abort', stop))
     try {
       for await (const chunk of source) {
         hasData = true
@@ -45,8 +52,7 @@ async function* readFile(file: File, signal: AbortSignal) {
       return
       // biome-ignore lint/suspicious/noExplicitAny: errors of the SDK have a code
     } catch (error: any) {
-      if (retryOptions.autoRetry === false || retries >= maxRetries || hasData)
-        throw error
+      if (!autoRetry || retries >= maxRetries || hasData) throw error
       // Like the SDK, always retry if there was no response at all.
       if (error.name !== 'FetchError' && !retryOptions.retryableErrorFn?.(error)) {
         throw error
@@ -54,6 +60,8 @@ async function* readFile(file: File, signal: AbortSignal) {
       log(error)
       const delay = retryDelayMultiplier ** (retries + 1) + Math.random()
       await setTimeout(Math.min(delay, maxRetryDelay) * 1000, undefined, {signal})
+    } finally {
+      signal.removeEventListener('abort', stop)
     }
   }
 }
@@ -108,15 +116,16 @@ export class GCSStore extends DataStore {
 
   read(file_id: string) {
     const abort = new AbortController()
-    const readable = new stream.PassThrough()
-    readable.once('close', () => abort.abort())
-    stream.pipeline(
-      readFile(this.bucket.file(file_id), abort.signal),
-      readable,
-      (error) => {
-        if (error) log(error)
-      }
-    )
+    const file = this.bucket.file(file_id)
+    const readable = stream.Readable.from(readFile(file, abort.signal), {
+      objectMode: false,
+    })
+    // By default, this waits until the generator yields again.
+    const {_destroy} = readable
+    readable._destroy = (error, callback) => {
+      abort.abort()
+      _destroy.call(readable, error, callback)
+    }
     return readable
   }
 

@@ -244,6 +244,19 @@ describe('GCSStore writes', () => {
     })
   }
 
+  it('only starts to read when the data is needed', async () => {
+    await write('01234', 0)
+    let count = 0
+    gcs.onOperation = () => {
+      count++
+      return undefined
+    }
+    const readable = store.read('id')
+    await setTimeout(50)
+    assert.equal(count, 0)
+    assert.equal((await buffer(readable)).toString(), '01234')
+  })
+
   it('stops the retries if nobody reads anymore', async () => {
     await write('01234', 0)
     let count = 0
@@ -251,9 +264,10 @@ describe('GCSStore writes', () => {
       count++
       return 503
     }
+    bucket.storage.retryOptions.maxRetryDelay = 0.1
     const readable = store.read('id').resume()
     while (!count) await setTimeout(1)
-    await setTimeout(5)
+    await setTimeout(20)
     readable.destroy()
     await setTimeout(300)
     assert.equal(count, 1)
