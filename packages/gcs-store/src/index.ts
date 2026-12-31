@@ -1,6 +1,7 @@
 import type {Bucket, CreateWriteStreamOptions, File} from '@google-cloud/storage'
 import {randomUUID} from 'node:crypto'
 import stream from 'node:stream'
+import {setTimeout} from 'node:timers/promises'
 import type http from 'node:http'
 import debug from 'debug'
 
@@ -22,63 +23,42 @@ async function isStored(file: File, write_id: string) {
 }
 
 /**
- * Like `file.createReadStream()`, but retries failed requests itself. When the SDK retries a
- * response such as a 503, it destroys a stream that is still needed for that response. This
- * causes an unhandled rejection, which stops the process.
+ * Yields the data of a file, and retries failed requests itself. When the SDK retries a download,
+ * it destroys a stream that it still needs. This causes an unhandled rejection, which stops the
+ * process. The same happens if its stream is destroyed before the response arrives, but a
+ * generator only stops once it has the first data.
  */
-function createReadStream(file: File) {
-  const {requestStream} = file
-  file.requestStream = (options) => {
-    // The SDK sets the defaults of all these options, but their types don't say so.
-    const {
-      autoRetry,
-      maxRetries = 3,
-      retryDelayMultiplier = 2,
-      maxRetryDelay = 64,
-      totalTimeout = 600,
-      retryableErrorFn,
-    } = file.storage.retryOptions
-    const result = new stream.PassThrough()
-    const deadline = Date.now() + totalTimeout * 1000
-    let retries = 0
+async function* readFile(file: File) {
+  file.interceptors.push({request: (options) => ({uri: '', ...options, maxRetries: 0})})
+  // The SDK sets the defaults of these options, but their types don't say so.
+  const {
+    autoRetry,
+    maxRetries = 3,
+    retryDelayMultiplier = 2,
+    maxRetryDelay = 64,
+    retryableErrorFn,
+  } = file.storage.retryOptions
 
-    const retry = () => {
-      const remaining = deadline - Date.now()
-      if (autoRetry === false || retries >= maxRetries || remaining <= 0) return false
-      const delay = retryDelayMultiplier ** ++retries + Math.random()
-      setTimeout(send, Math.min(Math.min(delay, maxRetryDelay) * 1000, remaining))
-      return true
+  for (let retries = 0; ; retries++) {
+    let hasData = false
+    try {
+      for await (const chunk of file.createReadStream()) {
+        hasData = true
+        yield chunk
+      }
+      return
+      // biome-ignore lint/suspicious/noExplicitAny: errors of the SDK have a code
+    } catch (error: any) {
+      // Like the SDK, always retry if there was no response at all.
+      const isRetryable = error.name === 'FetchError' || retryableErrorFn?.(error)
+      if (autoRetry === false || retries >= maxRetries || hasData || !isRetryable) {
+        throw error
+      }
+      log(error)
+      const delay = retryDelayMultiplier ** (retries + 1) + Math.random()
+      await setTimeout(Math.min(delay, maxRetryDelay) * 1000)
     }
-    const send = () => {
-      if (readable.destroyed) return
-      let hasResponse = false
-      let isRetried = false
-      requestStream
-        .call(file, {...options, maxRetries: 0})
-        .on('error', (error) => {
-          // Other errors, such as a failed authentication, are not retried by the SDK either.
-          if (!hasResponse && error.name === 'FetchError') isRetried ||= retry()
-          if (!isRetried) result.destroy(error)
-        })
-        .on('response', (response) => {
-          hasResponse = true
-          const {statusCode: code, statusMessage} = response
-          if (code < 200 || code > 299) {
-            const error = Object.assign(new Error(statusMessage), {code})
-            isRetried = Boolean(retryableErrorFn?.(error)) && retry()
-          }
-          // The SDK can not handle a response either if nobody reads the stream anymore.
-          if (!isRetried && !readable.destroyed) result.emit('response', response)
-        })
-        .resume()
-    }
-    send()
-    // `createReadStream` only uses the events of this stream.
-    return result as unknown as ReturnType<File['requestStream']>
   }
-
-  const readable = file.createReadStream()
-  return readable
 }
 
 export class GCSStore extends DataStore {
@@ -130,7 +110,7 @@ export class GCSStore extends DataStore {
   }
 
   read(file_id: string) {
-    return createReadStream(this.bucket.file(file_id))
+    return stream.Readable.from(readFile(this.bucket.file(file_id)), {objectMode: false})
   }
 
   /**
