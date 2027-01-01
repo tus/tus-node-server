@@ -72,14 +72,20 @@ export class PatchHandler extends BaseHandler {
         const upload_length = req.headers.get('upload-length')
         let maxBodySize: number
         let isBodyRead = false
-        if (upload_length !== null) {
+        // A client repeats the length if it did not get the response to the request that set it.
+        // The length does not change then, so treat the request like one without this header.
+        const isRepeatedLength =
+          upload_length !== null &&
+          upload_length === String(upload.size) &&
+          this.store.hasExtension('creation-defer-length')
+        if (upload_length !== null && !isRepeatedLength) {
           const size = Number.parseInt(upload_length, 10)
           // Throw error if extension is not supported
           if (!this.store.hasExtension('creation-defer-length')) {
             throw ERRORS.UNSUPPORTED_CREATION_DEFER_LENGTH_EXTENSION
           }
 
-          // Throw error if upload-length is already set.
+          // Throw error if another upload-length is already set.
           if (upload.size !== undefined) {
             throw ERRORS.INVALID_LENGTH
           }

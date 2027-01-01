@@ -1569,6 +1569,59 @@ describe('Server', () => {
       assert.equal(await fs.readFile(path.join(directory, id), 'utf8'), '01234AB')
     })
 
+    it('should accept a PATCH that repeats the declared length, but no other length', async () => {
+      const onUploadFinish = sinon.stub().resolves()
+      const server = new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+        onUploadFinish,
+      })
+      const send = (method: string, url: string, headers = {}, body?: string) =>
+        server.handleWeb(
+          new Request(url, {
+            method,
+            headers: {'Tus-Resumable': TUS_RESUMABLE, ...headers},
+            body,
+          })
+        )
+      const created = await send('POST', 'http://localhost/files', {
+        'Upload-Defer-Length': '1',
+      })
+      const url = created.headers.get('Location') as string
+      const patch = async (offset: number, length: number, body?: string) => {
+        const res = await send(
+          'PATCH',
+          url,
+          {
+            'Content-Type': 'application/offset+octet-stream',
+            'Upload-Offset': String(offset),
+            'Upload-Length': String(length),
+          },
+          body
+        )
+        return res.status
+      }
+
+      assert.equal(await patch(0, 10, '01234'), 204)
+      assert.equal(await patch(5, 11, '56789'), 400)
+      assert.equal(await patch(5, 3, '56789'), 400)
+      assert.equal(await patch(5, 10, '56789A'), 413)
+      assert.equal(onUploadFinish.callCount, 0)
+
+      assert.equal(await patch(5, 10, '56789'), 204)
+      assert.equal(onUploadFinish.callCount, 1)
+
+      // All data arrived: the same request has an old offset now, an empty one is at the end.
+      assert.equal(await patch(5, 10, '56789'), 409)
+      assert.equal(await patch(10, 9), 400)
+      assert.equal(onUploadFinish.callCount, 1)
+      assert.equal(await patch(10, 10), 204)
+      assert.equal(onUploadFinish.callCount, 2)
+
+      const id = url.split('/').pop() as string
+      assert.equal(await fs.readFile(path.join(directory, id), 'utf8'), '0123456789')
+    })
+
     it('should fire onResponseError hook when an error is thrown', async () => {
       const spy = sinon.spy()
       const server = new Server({
