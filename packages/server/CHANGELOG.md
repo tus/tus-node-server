@@ -1,5 +1,13 @@
 # @tus/server
 
+## 2.4.18
+
+### Patch Changes
+
+- 4c42cb2: Accept a `PATCH` request that repeats the `Upload-Length` an upload already has, instead of
+  answering 400. Some clients, such as tus-js-client 4, do this when they resume an upload with
+  a deferred length after a lost connection. Another length is still refused
+
 ## 2.4.17
 
 ### Patch Changes
