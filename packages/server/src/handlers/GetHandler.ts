@@ -91,11 +91,13 @@ export class GetHandler extends BaseHandler {
     }
 
     // Setting a header throws if its value has characters which are not allowed. So do this
-    // before the store opens the file, because nothing would close it then.
+    // before the store opens the file, because nothing would close it then. An error response
+    // uses `headers` too, and must not get these.
     const {contentType, contentDisposition} = this.filterContentType(stats)
-    headers.set('Content-Length', stats.offset.toString())
-    headers.set('Content-Type', contentType)
-    headers.set('Content-Disposition', contentDisposition)
+    const fileHeaders = new Headers(headers)
+    fileHeaders.set('Content-Length', stats.offset.toString())
+    fileHeaders.set('Content-Type', contentType)
+    fileHeaders.set('Content-Disposition', contentDisposition)
 
     const lock = await this.acquireLock(req, id, context)
     let file: stream.Readable | undefined
@@ -116,7 +118,7 @@ export class GetHandler extends BaseHandler {
       }
     }
 
-    return new Response(this.closeOnCancel(file), {headers, status: 200})
+    return new Response(this.closeOnCancel(file), {headers: fileHeaders, status: 200})
   }
 
   /**

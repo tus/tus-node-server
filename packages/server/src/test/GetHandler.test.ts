@@ -156,6 +156,14 @@ describe('GetHandler', () => {
       await assert.rejects(() => response.text(), /cannot open/)
     })
 
+    it('leaves the headers for an error response alone if the file cannot be read', async () => {
+      const {handler, store} = setup(new MemoryLocker())
+      store.read.throws(new Error('cannot read'))
+      const headers = new Headers({'Tus-Resumable': '1.0.0'})
+      await assert.rejects(() => handler.send(req, context, headers), /cannot read/)
+      assert.deepEqual([...headers.keys()], ['tus-resumable'])
+    })
+
     it('closes the file if releasing the lock fails', async () => {
       const {handler, file} = setup(slowLocker(() => Promise.reject(new Error('gone'))))
       await assert.rejects(() => handler.send(req, context), /gone/)
