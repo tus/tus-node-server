@@ -7,7 +7,7 @@ import stream from 'node:stream'
 import sinon from 'sinon'
 
 import {GetHandler} from '../handlers/GetHandler.js'
-import {type CancellationContext, DataStore, Upload} from '@tus/utils'
+import {type CancellationContext, DataStore, type Locker, Upload} from '@tus/utils'
 import {FileStore} from '@tus/file-store'
 import {MemoryLocker} from '@tus/server'
 import {createContext} from './utils.js'
@@ -107,6 +107,73 @@ describe('GetHandler', () => {
       assert.equal(res.headers.get('Content-Disposition'), 'attachment')
       assert.equal(store.getUpload.calledOnceWith(fileId), true)
       assert.equal(store.read.calledOnceWith(fileId), true)
+    })
+  })
+
+  describe('file streams', () => {
+    it('does not open the file if a header is invalid', async () => {
+      const store = sinon.createStubInstance(FileStore)
+      const metadata = {filetype: 'text/plain; a="\u732b"'}
+      store.getUpload.resolves(new Upload({id: '1234', offset: 5, size: 5, metadata}))
+      const handler = new GetHandler(store, serverOptions)
+      req = new Request(`http://localhost${path}/1234`, {method: 'GET'})
+      await assert.rejects(() => handler.send(req, context), TypeError)
+      assert.equal(store.read.callCount, 0)
+    })
+
+    const slowLocker = (unlock: () => Promise<void>) => ({
+      newLock: () => ({lock: async () => {}, unlock}),
+    })
+    const wait = () => new Promise<void>((resolve) => setTimeout(resolve, 50))
+
+    const setup = (
+      locker: Locker,
+      file: stream.Readable = fs.createReadStream(import.meta.filename)
+    ) => {
+      const store = sinon.createStubInstance(FileStore)
+      store.getUpload.resolves(new Upload({id: '1234', offset: 5, size: 5}))
+      // @ts-expect-error can be any stream
+      store.read.returns(file)
+      req = new Request(`http://localhost${path}/1234`, {method: 'GET'})
+      return {handler: new GetHandler(store, {path, locker}), file, store}
+    }
+
+    it('fails only the response if the file cannot be opened while the lock is released', async () => {
+      const {handler} = setup(slowLocker(wait), fs.createReadStream('/does/not/exist'))
+      const response = await handler.send(req, context)
+      await assert.rejects(() => response.text(), {code: 'ENOENT'})
+    })
+
+    it('fails only the response if opening the file fails right away', async () => {
+      const file = new stream.PassThrough()
+      const {handler, store} = setup(slowLocker(wait), file)
+      // @ts-expect-error can be any stream
+      store.read.callsFake(() => {
+        queueMicrotask(() => file.emit('error', new Error('cannot open')))
+        return file
+      })
+      const response = await handler.send(req, context)
+      await assert.rejects(() => response.text(), /cannot open/)
+    })
+
+    it('closes the file if releasing the lock fails', async () => {
+      const {handler, file} = setup(slowLocker(() => Promise.reject(new Error('gone'))))
+      await assert.rejects(() => handler.send(req, context), /gone/)
+      assert.equal(file.destroyed, true)
+    })
+
+    it('closes the file if the response is cancelled before it is read', async () => {
+      const {handler, file} = setup(new MemoryLocker())
+      const response = await handler.send(req, context)
+      await response.body?.cancel()
+      assert.equal(file.destroyed, true)
+    })
+
+    it('sends the whole file', async () => {
+      const {handler, file} = setup(new MemoryLocker())
+      const response = await handler.send(req, context)
+      assert.equal(await response.text(), fs.readFileSync(import.meta.filename, 'utf8'))
+      assert.equal(file.destroyed, true)
     })
   })
 
