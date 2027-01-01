@@ -307,6 +307,44 @@ describe('PatchHandler', () => {
       return assert.rejects(() => handler.send(req, context), {status_code: 400})
     })
 
+    it('should not mistake 1e+21 for the upload-length 1', () => {
+      const req = new Request(`https://example.com${path}/file`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/offset+octet-stream',
+          'Upload-Offset': '0',
+          'Upload-Length': '1e+21',
+        },
+        duplex: 'half',
+        body: new ArrayBuffer(1),
+      })
+      store.getUpload.resolves(new Upload({id: 'file', offset: 0, size: 1}))
+      store.hasExtension.withArgs('creation-defer-length').returns(true)
+
+      return assert.rejects(() => handler.send(req, context), {status_code: 400})
+    })
+
+    it('should accept the same upload-length again without declaring it again', async () => {
+      const req = new Request(`https://example.com${path}/file`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/offset+octet-stream',
+          'Upload-Offset': '0',
+          'Upload-Length': '10',
+        },
+        duplex: 'half',
+        body: new ArrayBuffer(10),
+      })
+      store.getUpload.resolves(new Upload({id: 'file', offset: 0, size: 10}))
+      store.hasExtension.withArgs('creation-defer-length').returns(true)
+      store.write.resolves(10)
+
+      const res = await handler.send(req, context)
+      assert.equal(res.status, 204)
+      assert.equal(store.declareUploadLength.called, false)
+      assert.equal(store.write.callCount, 1)
+    })
+
     it('must return a promise if the headers validate', () => {
       const req = new Request(`https://example.com${path}/1234`, {
         method: 'PATCH',
