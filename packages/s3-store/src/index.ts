@@ -970,6 +970,14 @@ export class S3Store extends DataStore {
         throw error
       }
 
+      // Another server can have finished, changed or replaced the upload since this one cached it.
+      if (this.shouldUseExpirationTags() && metadata['tus-completed'] === 'false') {
+        await this.clearCache(id)
+        const current = await this.getMetadata(id)
+        if (current['upload-id'] !== metadata['upload-id']) return this.getUpload(id)
+        metadata = current
+      }
+
       // Assume a missing multipart upload is complete for compatibility.
       return new Upload({
         ...metadata.file,
@@ -998,13 +1006,14 @@ export class S3Store extends DataStore {
    * Only known with expiration tags, and only for uploads that recorded it in `.info`.
    */
   private async hasPendingCompletion(id: string, metadata: MetadataValue) {
-    const isPending = (value: MetadataValue) => value['tus-completed'] === 'false'
-    if (!this.shouldUseExpirationTags() || !isPending(metadata)) return false
-
-    // Another server can have finished the upload since this one cached `.info`.
-    await this.clearCache(id)
     const {creation_date} = metadata.file
-    if (!creation_date || !isPending(await this.getMetadata(id))) return false
+    if (
+      !this.shouldUseExpirationTags() ||
+      metadata['tus-completed'] !== 'false' ||
+      !creation_date
+    ) {
+      return false
+    }
 
     // `create` marked the file of this upload, so an aborted upload does not match, even if an
     // older file has its ID.

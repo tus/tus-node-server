@@ -709,6 +709,39 @@ describe('S3DataStore', () => {
     assert.equal(upload.needsCompletion, false)
   })
 
+  it('should use the new state if another server replaced or changed the upload', async () => {
+    const options = {s3ClientConfig, expirationPeriodInMilliseconds: 60_000}
+    const [store, other] = [new S3Store(options), new S3Store(options)]
+    const id = shared.testId('changed-elsewhere')
+    await store.create(new Upload({id, offset: 0}))
+    await store.getUpload(id)
+
+    // The other server learns the length, but fails after S3 assembled the file.
+    await other.declareUploadLength(id, 5)
+    // @ts-expect-error protected method
+    const completeMetadata = sinon.stub(other, 'completeMetadata').rejects(new Error('x'))
+    await assert.rejects(other.write(Readable.from([Buffer.from('hello')]), id, 0))
+    completeMetadata.restore()
+    const pending = await store.getUpload(id)
+    assert.deepEqual([pending.size, pending.offset], [5, 5])
+    assert.equal(pending.needsCompletion, true)
+
+    // Then it finishes the upload, and aborts a new one with the same ID.
+    await other.write(Readable.from([]), id, 5)
+    await sleep(5)
+    await other.create(new Upload({id, size: 5, offset: 0}))
+    assert.equal((await store.getUpload(id)).offset, 0)
+    // @ts-expect-error protected method
+    const {'upload-id': UploadId} = await other.getMetadata(id)
+    // @ts-expect-error protected property
+    await other.client.abortMultipartUpload({
+      Bucket: s3ClientConfig.bucket,
+      Key: id,
+      UploadId,
+    })
+    assert.equal((await store.getUpload(id)).needsCompletion, false)
+  })
+
   it('should still report a finished upload after its deadline if completeMetadata failed', async () => {
     const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
     const id = shared.testId('head-after-deadline')
