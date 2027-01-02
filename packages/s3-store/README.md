@@ -208,6 +208,16 @@ automatically clean them up without a CRON job.
 If you want more granularity, it is still possible to configure a CRON job to call
 [`server.cleanExpiredUploads()`][cleanExpiredUploads] yourself.
 
+`server.cleanUpExpiredUploads()` only removes expired multipart uploads whose `.info`
+object is readable, belongs to tus, and names that multipart upload, so unfinished
+multipart uploads of other applications in the same bucket are left alone. If two
+`S3Store` instances share one bucket, their `.info` objects look the same and the shorter
+expiration can still clean up uploads from the other store. Orphaned multipart uploads
+whose `.info` object is missing (for example after an interrupted creation or cleanup)
+are skipped and should be cleaned up with an S3
+[`AbortIncompleteMultipartUpload`](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html)
+lifecycle rule.
+
 ## Examples
 
 ### Example: using `credentials` to fetch credentials inside a AWS container
