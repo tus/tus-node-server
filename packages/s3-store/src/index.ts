@@ -763,10 +763,12 @@ export class S3Store extends DataStore {
    */
   public async create(upload: Upload) {
     log(`[${upload.id}] initializing multipart upload`)
+    upload.creation_date = new Date().toISOString()
+
     const request: AWS.CreateMultipartUploadCommandInput = {
       Bucket: this.bucket,
       Key: upload.id,
-      Metadata: {'tus-version': TUS_RESUMABLE},
+      Metadata: {'tus-version': TUS_RESUMABLE, 'tus-created': upload.creation_date},
     }
 
     if (upload.metadata?.contentType) {
@@ -780,8 +782,6 @@ export class S3Store extends DataStore {
     if (upload.metadata?.contentEncoding) {
       request.ContentEncoding = upload.metadata.contentEncoding
     }
-
-    upload.creation_date = new Date().toISOString()
 
     const res = await this.client.createMultipartUpload(request)
     upload.storage = {
@@ -970,22 +970,17 @@ export class S3Store extends DataStore {
         throw error
       }
 
-      // If expiration tags are used and `.info` still records completion as pending,
-      // check that the final object exists (not an aborted upload) so HEAD retries `completeMetadata`.
-      let needsCompletion = false
-      const {size, creation_date} = metadata.file
-      if (
+      // If expiration tags are used and `.info` still records completion as pending, HEAD retries
+      // `completeMetadata`. `create` marked the file of this upload, so an aborted upload does not
+      // match, even if an older file has its ID. After its deadline HEAD would refuse the upload,
+      // although it is finished.
+      const {creation_date} = metadata.file
+      const needsCompletion =
         this.shouldUseExpirationTags() &&
         metadata['tus-completed'] === 'false' &&
-        size !== undefined &&
-        creation_date
-      ) {
-        const object = await this.headObject(id)
-        // An older object belongs to an earlier upload with this ID. S3 dates are in whole seconds.
-        const created = Math.floor(Date.parse(creation_date) / 1000) * 1000
-        needsCompletion =
-          object?.ContentLength === size && Number(object.LastModified) >= created
-      }
+        creation_date !== undefined &&
+        Date.now() <= this.getExpirationDate(creation_date).getTime() &&
+        (await this.headObject(id))?.Metadata?.['tus-created'] === creation_date
 
       // Assume a missing multipart upload is complete for compatibility.
       return new Upload({

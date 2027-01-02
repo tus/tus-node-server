@@ -695,6 +695,27 @@ describe('S3DataStore', () => {
     assert.equal(onUploadFinish.callCount, 1)
   })
 
+  it('should still report a finished upload after its deadline if completeMetadata failed', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
+    const id = shared.testId('head-after-deadline')
+    await store.create(new Upload({id, size: 5, offset: 0}))
+    // @ts-expect-error protected method
+    sinon.stub(store, 'completeMetadata').rejects(new Error('x'))
+    await assert.rejects(store.write(Readable.from([Buffer.from('hello')]), id, 0))
+    assert.equal((await store.getUpload(id)).needsCompletion, true)
+
+    // @ts-expect-error protected property
+    store.expirationPeriodInMilliseconds = 1
+    const response = await new TusServer({path: '/files', datastore: store}).handleWeb(
+      new Request(`http://localhost/files/${id}`, {
+        method: 'HEAD',
+        headers: {'Tus-Resumable': '1.0.0'},
+      })
+    )
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('Upload-Offset'), '5')
+  })
+
   for (const size of [5, undefined]) {
     it(`should not mark an aborted upload of size ${size} as needing completion on HEAD`, async () => {
       const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
@@ -720,9 +741,8 @@ describe('S3DataStore', () => {
     const {bucket: Bucket} = s3ClientConfig
     // @ts-expect-error protected property
     const {client} = store
-    await client.putObject({Bucket, Key: id, Body: 'older'})
-    // S3 stores the date of an object in seconds.
-    await sleep(1100)
+    await store.create(new Upload({id, size: 5, offset: 0}))
+    await store.write(Readable.from([Buffer.from('older')]), id, 0)
     await store.create(new Upload({id, size: 5, offset: 0}))
     // @ts-expect-error protected method
     const {'upload-id': UploadId} = await store.getMetadata(id)
