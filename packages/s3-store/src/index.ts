@@ -941,10 +941,10 @@ export class S3Store extends DataStore {
     return newOffset
   }
 
-  public async getUpload(id: string): Promise<Upload> {
-    let metadata: MetadataValue
+  /** Reads the metadata, with errors that can be sent to clients. */
+  private async getMetadataForClient(id: string): Promise<MetadataValue> {
     try {
-      metadata = await this.getMetadata(id)
+      return await this.getMetadata(id)
     } catch (error) {
       if (isS3NotFoundError(error)) {
         log('getUpload: No file found.', error)
@@ -958,7 +958,10 @@ export class S3Store extends DataStore {
         ERRORS.UNKNOWN_ERROR
       )
     }
+  }
 
+  public async getUpload(id: string): Promise<Upload> {
+    let metadata = await this.getMetadataForClient(id)
     let offset = 0
 
     try {
@@ -973,7 +976,7 @@ export class S3Store extends DataStore {
       // Another server can have finished, changed or replaced the upload since this one cached it.
       if (this.shouldUseExpirationTags() && metadata['tus-completed'] === 'false') {
         await this.clearCache(id)
-        const current = await this.getMetadata(id)
+        const current = await this.getMetadataForClient(id)
         if (current['upload-id'] !== metadata['upload-id']) return this.getUpload(id)
         metadata = current
       }
@@ -1010,7 +1013,9 @@ export class S3Store extends DataStore {
     if (
       !this.shouldUseExpirationTags() ||
       metadata['tus-completed'] !== 'false' ||
-      !creation_date
+      !creation_date ||
+      // HEAD would refuse the upload after its deadline, although it is finished.
+      Date.now() > this.getExpirationDate(creation_date).getTime()
     ) {
       return false
     }
@@ -1018,10 +1023,7 @@ export class S3Store extends DataStore {
     // `create` marked the file of this upload, so an aborted upload does not match, even if an
     // older file has its ID.
     const object = await this.headObject(id)
-    if (object?.Metadata?.['tus-created'] !== creation_date) return false
-
-    // After its deadline HEAD would refuse the upload, although it is finished.
-    return Date.now() <= this.getExpirationDate(creation_date).getTime()
+    return object?.Metadata?.['tus-created'] === creation_date
   }
 
   public async declareUploadLength(file_id: string, upload_length: number) {

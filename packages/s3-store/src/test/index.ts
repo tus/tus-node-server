@@ -742,6 +742,16 @@ describe('S3DataStore', () => {
     assert.equal((await store.getUpload(id)).needsCompletion, false)
   })
 
+  it('should not find an upload that another server removed', async () => {
+    const options = {s3ClientConfig, expirationPeriodInMilliseconds: 60_000}
+    const [store, other] = [new S3Store(options), new S3Store(options)]
+    const id = shared.testId('removed-elsewhere')
+    await store.create(new Upload({id, size: 5, offset: 0}))
+    await store.getUpload(id)
+    await other.remove(id)
+    await assert.rejects(store.getUpload(id), ERRORS.FILE_NOT_FOUND)
+  })
+
   it('should still report a finished upload after its deadline if completeMetadata failed', async () => {
     const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
     const id = shared.testId('head-after-deadline')
@@ -753,6 +763,8 @@ describe('S3DataStore', () => {
 
     // @ts-expect-error protected property
     store.expirationPeriodInMilliseconds = 1
+    // @ts-expect-error protected property
+    sinon.stub(store.client, 'headObject').rejects(new Error('timeout'))
     const response = await new TusServer({path: '/files', datastore: store}).handleWeb(
       new Request(`http://localhost/files/${id}`, {
         method: 'HEAD',
