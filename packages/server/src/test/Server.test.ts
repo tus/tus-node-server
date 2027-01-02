@@ -1104,7 +1104,8 @@ describe('Server', () => {
       assert.equal(await server.cleanUpExpiredUploads(), 1)
 
       const response = await patch
-      assert.equal(response.headers.get('upload-offset'), '4')
+      assert.equal(response.status, 410)
+      assert.equal(response.headers.get('upload-offset'), null)
       assert.equal(onUploadFinish.called, false)
       await assert.rejects(datastore.getUpload(upload.id), {status_code: 404})
     })

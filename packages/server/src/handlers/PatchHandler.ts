@@ -125,6 +125,20 @@ export class PatchHandler extends BaseHandler {
             ? {...context, signal: new AbortController().signal}
             : context
         )
+
+        // If the write was cut short after the upload expired (for example by
+        // `cleanUpExpiredUploads`), do not answer 204 for an unfinished upload that is
+        // about to be deleted.
+        if (
+          context.signal.aborted &&
+          newOffset !== upload.size &&
+          upload.creation_date &&
+          this.store.hasExtension('expiration') &&
+          this.store.getExpiration() > 0 &&
+          Date.now() > expiration
+        ) {
+          throw ERRORS.FILE_NO_LONGER_EXISTS
+        }
       } finally {
         await lock.unlock()
       }
