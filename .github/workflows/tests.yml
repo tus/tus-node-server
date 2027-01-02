@@ -40,6 +40,8 @@ jobs:
           # External PRs cannot reach this step until the environment is approved.
           ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
           allow-unsafe-pr-checkout: true
+          # The code of a pull request does not need the token of this workflow.
+          persist-credentials: false
 
       - name: Decrypt keyfile
         run: ./.github/scripts/decrypt_secret.sh

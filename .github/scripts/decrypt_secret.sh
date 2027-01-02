@@ -1,5 +1,6 @@
 #!/bin/sh
 
 # --batch to prevent interactive command --yes to assume "yes" for questions
-gpg --quiet --batch --yes --decrypt --passphrase="$KEYFILE_PASSPHRASE" \
---output keyfile.json keyfile.json.gpg
+# The passphrase goes through stdin, because other processes can see arguments.
+printf '%s' "$KEYFILE_PASSPHRASE" | gpg --quiet --batch --yes --decrypt \
+--pinentry-mode loopback --passphrase-fd 0 --output keyfile.json keyfile.json.gpg
