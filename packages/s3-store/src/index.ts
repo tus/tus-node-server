@@ -54,6 +54,7 @@ export type MetadataValue = {
   file: Upload
   'upload-id': string
   'tus-version': string
+  'tus-completed'?: 'true' | 'false'
 }
 
 function calcOffsetFromParts(parts?: Array<AWS.Part>) {
@@ -220,15 +221,19 @@ export class S3Store extends DataStore {
    */
   protected async saveMetadata(upload: Upload, uploadId: string) {
     log(`[${upload.id}] saving metadata`)
+    const metadata: Record<string, string> = {
+      'upload-id': uploadId,
+      'tus-version': TUS_RESUMABLE,
+    }
+    if (this.shouldUseExpirationTags()) {
+      metadata['tus-completed'] = 'false'
+    }
     await this.client.putObject({
       Bucket: this.bucket,
       Key: this.infoKey(upload.id),
       Body: JSON.stringify(upload),
       Tagging: this.useCompleteTag('false'),
-      Metadata: {
-        'upload-id': uploadId,
-        'tus-version': TUS_RESUMABLE,
-      },
+      Metadata: metadata,
     })
     log(`[${upload.id}] metadata file saved`)
   }
@@ -247,6 +252,7 @@ export class S3Store extends DataStore {
       Metadata: {
         'upload-id': uploadId,
         'tus-version': TUS_RESUMABLE,
+        'tus-completed': 'true',
       },
     })
   }
@@ -270,6 +276,7 @@ export class S3Store extends DataStore {
     const metadata: MetadataValue = {
       'tus-version': Metadata?.['tus-version'] as string,
       'upload-id': Metadata?.['upload-id'] as string,
+      'tus-completed': Metadata?.['tus-completed'] as MetadataValue['tus-completed'],
       file: new Upload({
         id,
         size: Number.isFinite(file.size) ? Number.parseInt(file.size, 10) : undefined,
@@ -963,11 +970,29 @@ export class S3Store extends DataStore {
         throw error
       }
 
+      // If expiration tags are used and `.info` still records completion as pending,
+      // check that the final object exists (not an aborted upload) so HEAD retries `completeMetadata`.
+      let needsCompletion = false
+      const {size, creation_date} = metadata.file
+      if (
+        this.shouldUseExpirationTags() &&
+        metadata['tus-completed'] === 'false' &&
+        size !== undefined &&
+        creation_date
+      ) {
+        const object = await this.headObject(id)
+        // An older object belongs to an earlier upload with this ID. S3 dates are in whole seconds.
+        const created = Math.floor(Date.parse(creation_date) / 1000) * 1000
+        needsCompletion =
+          object?.ContentLength === size && Number(object.LastModified) >= created
+      }
+
       // Assume a missing multipart upload is complete for compatibility.
       return new Upload({
         ...metadata.file,
         offset: metadata.file.size as number,
         size: metadata.file.size,
+        needsCompletion,
         metadata: metadata.file.metadata,
         storage: metadata.file.storage,
       })

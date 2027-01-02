@@ -642,6 +642,96 @@ describe('S3DataStore', () => {
     assert.deepEqual(TagSet, [{Key: 'Tus-Completed', Value: 'true'}])
   })
 
+  it('should repair the completion tag on HEAD after completeMetadata failed', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
+    const id = shared.testId('head-repair-tag')
+    const onUploadFinish = sinon.spy(async () => {})
+    const server = new TusServer({path: '/files', datastore: store, onUploadFinish})
+    const head = () =>
+      server.handleWeb(
+        new Request(`http://localhost/files/${id}`, {
+          method: 'HEAD',
+          headers: {'Tus-Resumable': '1.0.0'},
+        })
+      )
+    await store.create(new Upload({id, size: 5, offset: 0}))
+    // @ts-expect-error protected property
+    const client: S3 = store.client
+
+    // First fail multipart completion on PATCH so HEAD performs recovery, then fail completeMetadata.
+    const completeMultipart = sinon
+      .stub(client, 'completeMultipartUpload')
+      .rejects(new Error('transient'))
+    await assert.rejects(store.write(Readable.from([Buffer.from('hello')]), id, 0))
+    completeMultipart.restore()
+
+    // @ts-expect-error protected method
+    const completeMetadata = sinon.stub(store, 'completeMetadata').rejects(new Error('x'))
+    assert.equal((await head()).status, 500)
+    assert.equal(onUploadFinish.callCount, 0)
+    completeMetadata.restore()
+
+    // Next HEAD should repair the Tus-Completed tag and run onUploadFinish once.
+    const completeSpy = sinon.spy(
+      store as unknown as {completeMetadata: (upload: Upload) => Promise<void>},
+      'completeMetadata'
+    )
+    const repaired = await head()
+    assert.equal(repaired.status, 200)
+    assert.equal(repaired.headers.get('Upload-Offset'), '5')
+    assert.equal(completeSpy.callCount, 1)
+    assert.equal(onUploadFinish.callCount, 1)
+
+    const {TagSet} = await client.getObjectTagging({
+      Bucket: s3ClientConfig.bucket,
+      Key: `${id}.info`,
+    })
+    assert.deepEqual(TagSet, [{Key: 'Tus-Completed', Value: 'true'}])
+
+    // A further HEAD is read-only and does not re-write metadata or re-run the hook.
+    const followUp = await head()
+    assert.equal(followUp.status, 200)
+    assert.equal(completeSpy.callCount, 1)
+    assert.equal(onUploadFinish.callCount, 1)
+  })
+
+  for (const size of [5, undefined]) {
+    it(`should not mark an aborted upload of size ${size} as needing completion on HEAD`, async () => {
+      const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
+      const id = shared.testId(`aborted-no-repair-${size}`)
+      await store.create(new Upload({id, size, offset: 0}))
+      // @ts-expect-error protected method
+      const {'upload-id': UploadId} = await store.getMetadata(id)
+      // @ts-expect-error protected property
+      await store.client.abortMultipartUpload({
+        Bucket: s3ClientConfig.bucket,
+        Key: id,
+        UploadId,
+      })
+
+      const upload = await store.getUpload(id)
+      assert.equal(upload.needsCompletion, false)
+    })
+  }
+
+  it('should not mark an aborted upload as needing completion if an older file has its name', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
+    const id = shared.testId('aborted-replacement')
+    const {bucket: Bucket} = s3ClientConfig
+    // @ts-expect-error protected property
+    const {client} = store
+    await client.putObject({Bucket, Key: id, Body: 'older'})
+    // S3 stores the date of an object in seconds.
+    await sleep(1100)
+    await store.create(new Upload({id, size: 5, offset: 0}))
+    // @ts-expect-error protected method
+    const {'upload-id': UploadId} = await store.getMetadata(id)
+    await client.abortMultipartUpload({Bucket, Key: id, UploadId})
+
+    const upload = await store.getUpload(id)
+    assert.equal(upload.needsCompletion, false)
+  })
+
   for (const abortsFinished of [false, true]) {
     describe(`removing an upload, S3 ${abortsFinished ? 'accepts' : 'refuses'} to abort a finished one`, () => {
       const {bucket: Bucket} = s3ClientConfig
