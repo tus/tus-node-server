@@ -768,7 +768,10 @@ export class S3Store extends DataStore {
     const request: AWS.CreateMultipartUploadCommandInput = {
       Bucket: this.bucket,
       Key: upload.id,
-      Metadata: {'tus-version': TUS_RESUMABLE, 'tus-created': upload.creation_date},
+      Metadata: {
+        'tus-version': TUS_RESUMABLE,
+        ...(this.shouldUseExpirationTags() && {'tus-created': upload.creation_date}),
+      },
     }
 
     if (upload.metadata?.contentType) {
