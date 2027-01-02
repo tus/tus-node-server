@@ -149,9 +149,20 @@ export class Server extends EventEmitter {
       log('Unexpected error', error)
       await body?.cancel().catch(() => {})
       for (const name of headers.keys()) res.removeHeader(name)
+      const fallbackHeaders = new Headers()
+      if (request.method !== 'GET') {
+        this.setProtocolHeaders(request, fallbackHeaders)
+      }
+      for (const [name, value] of fallbackHeaders.entries()) {
+        try {
+          res.setHeader(name, value)
+        } catch {
+          // Ignore any configured baseline header that Node.js also refuses.
+        }
+      }
       return sendNodeResponse(
         res,
-        new Response(ERRORS.UNKNOWN_ERROR.body, {
+        new Response(request.method === 'HEAD' ? null : ERRORS.UNKNOWN_ERROR.body, {
           status: ERRORS.UNKNOWN_ERROR.status_code,
         })
       )
@@ -233,28 +244,7 @@ export class Server extends EventEmitter {
       return res
     }
 
-    // The Tus-Resumable header MUST be included in every request and
-    // response except for OPTIONS requests. The value MUST be the version
-    // of the protocol used by the Client or the Server.
-    headers.set('Tus-Resumable', TUS_RESUMABLE)
-
-    // CORS must be set before the 412 and validation 400 returns below.
-    // Browsers otherwise treat those as a network failure and cannot read
-    // the status. GET still dispatches earlier and stays CORS-less.
-    const corsOrigin = this.getCorsOrigin(req.headers.get('origin'))
-    if (corsOrigin) {
-      headers.set('Access-Control-Allow-Origin', corsOrigin)
-    }
-    headers.set(
-      'Access-Control-Expose-Headers',
-      this.options.exposedHeaders?.length
-        ? [...HEADERS, this.options.exposedHeaders].join(', ')
-        : EXPOSED_HEADERS
-    )
-
-    if (this.options.allowedCredentials === true) {
-      headers.set('Access-Control-Allow-Credentials', 'true')
-    }
+    this.setProtocolHeaders(req, headers)
 
     if (req.method !== 'OPTIONS' && !req.headers.get('tus-resumable')) {
       return this.write(
@@ -355,6 +345,31 @@ export class Server extends EventEmitter {
       })
     }
     setMethod(req as Request)
+  }
+
+  private setProtocolHeaders(req: Request | ServerRequest, headers: Headers) {
+    // The Tus-Resumable header MUST be included in every request and
+    // response except for OPTIONS requests. The value MUST be the version
+    // of the protocol used by the Client or the Server.
+    headers.set('Tus-Resumable', TUS_RESUMABLE)
+
+    // CORS must be set before the 412 and validation 400 returns below.
+    // Browsers otherwise treat those as a network failure and cannot read
+    // the status. GET still dispatches earlier and stays CORS-less.
+    const corsOrigin = this.getCorsOrigin(req.headers.get('origin'))
+    if (corsOrigin) {
+      headers.set('Access-Control-Allow-Origin', corsOrigin)
+    }
+    headers.set(
+      'Access-Control-Expose-Headers',
+      this.options.exposedHeaders?.length
+        ? [...HEADERS, this.options.exposedHeaders].join(', ')
+        : EXPOSED_HEADERS
+    )
+
+    if (this.options.allowedCredentials === true) {
+      headers.set('Access-Control-Allow-Credentials', 'true')
+    }
   }
 
   private getCorsOrigin(origin?: string | null): string | null {

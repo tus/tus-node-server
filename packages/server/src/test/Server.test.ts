@@ -185,6 +185,46 @@ describe('Server', () => {
       }
     })
 
+    it('keeps CORS and Tus-Resumable headers if Node.js refuses a PATCH response header', async () => {
+      const origin = 'https://app.example.com'
+      const hookServer = new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+        allowedOrigins: [origin],
+        allowedCredentials: true,
+        onUploadFinish: async () => ({
+          headers: {'X-Bad': 'a\x7fb'},
+        }),
+      })
+      const httpServer = hookServer.listen(0, '127.0.0.1')
+      try {
+        const created = await request(httpServer)
+          .post('/files')
+          .set('Origin', origin)
+          .set('Tus-Resumable', TUS_RESUMABLE)
+          .set('Upload-Length', '5')
+          .expect(201)
+        const locPath = new URL(created.headers.location).pathname
+
+        const res = await request(httpServer)
+          .patch(locPath)
+          .set('Origin', origin)
+          .set('Tus-Resumable', TUS_RESUMABLE)
+          .set('Upload-Offset', '0')
+          .set('Content-Type', 'application/offset+octet-stream')
+          .send('hello')
+          .expect(500)
+
+        assert.equal(res.headers['tus-resumable'], TUS_RESUMABLE)
+        assert.equal(res.headers['access-control-allow-origin'], origin)
+        assert.equal(res.headers['access-control-allow-credentials'], 'true')
+        assert.ok(res.headers['access-control-expose-headers'])
+        assert.equal(res.headers['x-bad'], undefined)
+      } finally {
+        httpServer.close()
+      }
+    })
+
     it('keeps response headers behind middleware that wraps writeHead', async () => {
       server.get('/cookies', () => {
         const headers = new Headers({Location: '/somewhere'})
