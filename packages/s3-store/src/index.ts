@@ -1085,6 +1085,15 @@ export class S3Store extends DataStore {
     return this.expirationPeriodInMilliseconds
   }
 
+  private async isTusMultipartUpload(id: string, uploadId: string): Promise<boolean> {
+    if (!id || !uploadId) return false
+    const info = await this.headObject(this.infoKey(id))
+    return (
+      Boolean(info?.Metadata?.['tus-version']) &&
+      info?.Metadata?.['upload-id'] === uploadId
+    )
+  }
+
   private async multipartUploadExists(id: string, uploadId: string): Promise<boolean> {
     try {
       await this.client.listParts({
@@ -1136,32 +1145,40 @@ export class S3Store extends DataStore {
         expiredUploads.map(({Key, UploadId}) => {
           const id = Key as string
           return withLock(id, async () => {
+            // Only clean up multipart uploads whose `.info` object belongs to tus and names
+            // this upload, so uploads of other applications in the same bucket are left alone.
+            if (!(await this.isTusMultipartUpload(id, UploadId as string))) return
             // A request may have finished or removed the upload before we got the lock.
             if (!(await this.multipartUploadExists(id, UploadId as string))) return
 
-            // Abort last, so that the next cleanup finds the upload again if this fails.
-            const {Deleted, Errors} = await this.client.deleteObjects({
-              Bucket: this.bucket,
-              Delete: {
-                Objects: [{Key: this.infoKey(id)}, {Key: this.partKey(id, true)}],
-              },
-            })
-            // If `.info` remained without its multipart upload, the upload would look finished.
-            if (Errors?.length) {
-              throw new Error(
-                `Failed to delete ${Errors.map((error) => `${error.Key} (${error.Code})`).join(', ')}`
-              )
+            // Evict cached metadata before deleting `.info`, so a cache failure leaves `.info`
+            // in place for the next cleanup instead of orphaning the multipart upload.
+            await this.clearCache(id)
+            // Abort last, because without its multipart upload the upload would look finished as
+            // long as `.info` exists. If only the abort fails, a later cleanup skips the upload,
+            // and its parts stay until an S3 lifecycle rule removes them.
+            // `.info` goes after `.part`, so that the next cleanup finds the upload again if the
+            // `.part` object could not be deleted.
+            let removed = 0
+            for (const key of [this.partKey(id, true), this.infoKey(id)]) {
+              const {Deleted, Errors} = await this.client.deleteObjects({
+                Bucket: this.bucket,
+                Delete: {Objects: [{Key: key}]},
+              })
+              if (Errors?.length) {
+                throw new Error(`Failed to delete ${Errors[0].Key} (${Errors[0].Code})`)
+              }
+              removed += Deleted?.length ?? 0
             }
-            // The same goes for cached metadata.
+            // A `GET` request, which has no lock, may have cached the metadata again.
             await this.clearCache(id)
             await this.client.abortMultipartUpload({
               Bucket: this.bucket,
               Key: id,
               UploadId,
             })
-            // A request without the lock, such as `GET`, may have cached the metadata again.
             await this.clearCache(id)
-            deleted += Deleted?.length ?? 0
+            deleted += removed
           })
         })
       )

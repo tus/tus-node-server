@@ -1049,6 +1049,9 @@ describe('S3DataStore', () => {
     sinon.stub(client, 'listMultipartUploads').resolves({
       Uploads: [{Key: 'expired', UploadId: 'upload-id', Initiated: new Date(0)}],
     })
+    sinon.stub(client, 'headObject').resolves({
+      Metadata: {'tus-version': '1.0.0', 'upload-id': 'upload-id'},
+    } as never)
     sinon.stub(client, 'listParts').resolves({})
     // S3 answers with 200, even if it could not delete every object.
     sinon.stub(client, 'deleteObjects').resolves({
@@ -1073,6 +1076,9 @@ describe('S3DataStore', () => {
       .resolves({...page('failing'), IsTruncated: true, NextKeyMarker: 'failing'})
       .onSecondCall()
       .resolves(page('remaining'))
+    sinon.stub(client, 'headObject').resolves({
+      Metadata: {'tus-version': '1.0.0', 'upload-id': 'remaining-id'},
+    } as never)
     sinon.stub(client, 'listParts').resolves({})
     sinon.stub(client, 'deleteObjects').resolves({})
     const abort = sinon.stub(client, 'abortMultipartUpload').resolves({})
@@ -1121,8 +1127,15 @@ describe('S3DataStore', () => {
     sinon.stub(client, 'listMultipartUploads').resolves({
       Uploads: [{Key: 'expired', UploadId: 'upload-id', Initiated: new Date(0)}],
     })
+    sinon.stub(client, 'headObject').resolves({
+      Metadata: {'tus-version': '1.0.0', 'upload-id': 'upload-id'},
+    } as never)
     sinon.stub(client, 'listParts').resolves({})
-    sinon.stub(client, 'deleteObjects').resolves({Deleted: [{Key: 'expired.info'}]})
+    sinon
+      .stub(client, 'deleteObjects')
+      .resolves({})
+      .onSecondCall()
+      .resolves({Deleted: [{Key: 'expired.info'}]})
     sinon.stub(client, 'abortMultipartUpload').resolves({})
 
     try {
@@ -1144,6 +1157,9 @@ describe('S3DataStore', () => {
     sinon.stub(client, 'listMultipartUploads').resolves({
       Uploads: [{Key: 'expired', UploadId: 'upload-id', Initiated: new Date(0)}],
     })
+    sinon.stub(client, 'headObject').resolves({
+      Metadata: {'tus-version': '1.0.0', 'upload-id': 'upload-id'},
+    } as never)
     sinon.stub(client, 'listParts').resolves({})
     sinon.stub(client, 'deleteObjects').resolves({})
     sinon.stub(client, 'abortMultipartUpload').resolves({})
@@ -1202,6 +1218,179 @@ describe('S3DataStore', () => {
 
     await store.deleteExpired()
     await assert.rejects(store.getUpload(id), ERRORS.FILE_NOT_FOUND)
+  })
+
+  it('should keep `.info` if the `.part` object of an expired upload can not be deleted', async () => {
+    const store = new S3Store({
+      expirationPeriodInMilliseconds: 1,
+      s3ClientConfig: {...s3ClientConfig},
+    })
+    // @ts-expect-error private member
+    const {client} = store
+    sinon.stub(client, 'listMultipartUploads').resolves({
+      Uploads: [{Key: 'expired', UploadId: 'expired-id', Initiated: new Date(0)}],
+    })
+    sinon
+      .stub(client, 'headObject')
+      .resolves({Metadata: {'tus-version': '1.0.0', 'upload-id': 'expired-id'}})
+    sinon.stub(client, 'listParts').resolves({})
+    const abort = sinon.stub(client, 'abortMultipartUpload').resolves({})
+    const deleteObjects = sinon
+      .stub(client, 'deleteObjects')
+      .resolves({Errors: [{Key: 'expired.part', Code: 'InternalError'}]})
+    await assert.rejects(() => store.deleteExpired(), /expired\.part \(InternalError\)/)
+    const keys = deleteObjects.args.flatMap(([input]) => input.Delete?.Objects)
+    assert.deepEqual(keys, [{Key: 'expired.part'}])
+    assert.equal(abort.called, false)
+  })
+
+  it('should skip expired multipart uploads without a tus .info object', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 1})
+    // @ts-expect-error protected property
+    const {client} = store
+    const Bucket = s3ClientConfig.bucket
+    const noInfoKey = shared.testId('other-app-no-info')
+    const foreignInfoKey = shared.testId('other-app-foreign-info')
+    const tusUpload = new Upload({
+      id: shared.testId('expired-tus-upload'),
+      size: 10,
+      offset: 0,
+    })
+
+    const noInfo = await client.createMultipartUpload({Bucket, Key: noInfoKey})
+    const foreignInfo = await client.createMultipartUpload({Bucket, Key: foreignInfoKey})
+    await client.putObject({
+      Bucket,
+      Key: `${foreignInfoKey}.info`,
+      Body: 'not a tus info object',
+    })
+    await client.putObject({
+      Bucket,
+      Key: `${foreignInfoKey}.part`,
+      Body: 'not a tus part',
+    })
+    await store.create(tusUpload)
+    // @ts-expect-error protected method
+    const {'upload-id': tusUploadId} = await store.getMetadata(tusUpload.id)
+
+    try {
+      sinon.stub(client, 'listMultipartUploads').resolves({
+        Uploads: [
+          {Key: noInfoKey, UploadId: noInfo.UploadId, Initiated: new Date(0)},
+          {Key: foreignInfoKey, UploadId: foreignInfo.UploadId, Initiated: new Date(0)},
+          {Key: tusUpload.id, UploadId: tusUploadId, Initiated: new Date(0)},
+        ],
+      })
+
+      await store.deleteExpired()
+
+      // The expired tus upload was cleaned up.
+      await assert.rejects(store.getUpload(tusUpload.id), ERRORS.FILE_NOT_FOUND)
+      await assert.rejects(
+        client.listParts({Bucket, Key: tusUpload.id, UploadId: tusUploadId}),
+        {name: 'NoSuchUpload'}
+      )
+
+      // The non-tus multipart uploads and their sidecar objects were left alone.
+      await client.listParts({Bucket, Key: noInfoKey, UploadId: noInfo.UploadId})
+      await client.listParts({
+        Bucket,
+        Key: foreignInfoKey,
+        UploadId: foreignInfo.UploadId,
+      })
+      await client.headObject({Bucket, Key: `${foreignInfoKey}.info`})
+      await client.headObject({Bucket, Key: `${foreignInfoKey}.part`})
+    } finally {
+      await client
+        .abortMultipartUpload({Bucket, Key: noInfoKey, UploadId: noInfo.UploadId})
+        .catch(() => {})
+      await client
+        .abortMultipartUpload({
+          Bucket,
+          Key: foreignInfoKey,
+          UploadId: foreignInfo.UploadId,
+        })
+        .catch(() => {})
+      await client
+        .deleteObjects({
+          Bucket,
+          Delete: {
+            Objects: [
+              {Key: `${foreignInfoKey}.info`},
+              {Key: `${foreignInfoKey}.part`},
+              {Key: `${tusUpload.id}.info`},
+            ],
+          },
+        })
+        .catch(() => {})
+    }
+  })
+
+  it('should skip an expired multipart upload when .info names a different upload', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 1})
+    // @ts-expect-error protected property
+    const {client} = store
+    const Bucket = s3ClientConfig.bucket
+    const id = shared.testId('mismatched-upload-id')
+
+    // An older multipart upload on the same key, while `.info` belongs to a newer tus upload.
+    const older = await client.createMultipartUpload({Bucket, Key: id})
+    await store.create(new Upload({id, size: 10, offset: 0}))
+
+    try {
+      sinon.stub(client, 'listMultipartUploads').resolves({
+        Uploads: [{Key: id, UploadId: older.UploadId, Initiated: new Date(0)}],
+      })
+
+      assert.equal(await store.deleteExpired(), 0)
+      await client.listParts({Bucket, Key: id, UploadId: older.UploadId})
+      assert.equal((await store.getUpload(id)).offset, 0)
+    } finally {
+      await client
+        .abortMultipartUpload({Bucket, Key: id, UploadId: older.UploadId})
+        .catch(() => {})
+      await store.remove(id).catch(() => {})
+    }
+  })
+
+  it('should skip an expired multipart upload when reading .info returns 403', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 1})
+    // @ts-expect-error protected property
+    const {client} = store
+    sinon.stub(client, 'listMultipartUploads').resolves({
+      Uploads: [
+        {Key: 'other-prefix/file', UploadId: 'upload-id', Initiated: new Date(0)},
+      ],
+    })
+    sinon.stub(client, 'headObject').rejects({$metadata: {httpStatusCode: 403}})
+    const listParts = sinon.stub(client, 'listParts').resolves({})
+    const deleteObjects = sinon.stub(client, 'deleteObjects').resolves({})
+    const abort = sinon.stub(client, 'abortMultipartUpload').resolves({})
+
+    assert.equal(await store.deleteExpired(), 0)
+    assert.equal(listParts.called, false)
+    assert.equal(deleteObjects.called, false)
+    assert.equal(abort.called, false)
+  })
+
+  it('should propagate unexpected errors when checking .info during expiration cleanup', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 1})
+    // @ts-expect-error protected property
+    const {client} = store
+    const error = Object.assign(new Error('Service Unavailable'), {
+      name: 'ServiceUnavailable',
+      $metadata: {httpStatusCode: 503},
+    })
+    sinon.stub(client, 'listMultipartUploads').resolves({
+      Uploads: [{Key: 'expired', UploadId: 'upload-id', Initiated: new Date(0)}],
+    })
+    sinon.stub(client, 'headObject').rejects(error)
+    const deleteObjects = sinon.stub(client, 'deleteObjects').resolves({})
+    const abort = sinon.stub(client, 'abortMultipartUpload').resolves({})
+
+    await assert.rejects(store.deleteExpired(), (thrown) => thrown === error)
+    assert.equal(deleteObjects.called, false)
+    assert.equal(abort.called, false)
   })
 
   it('should use default maxMultipartParts when not specified', () => {
