@@ -695,6 +695,20 @@ describe('S3DataStore', () => {
     assert.equal(onUploadFinish.callCount, 1)
   })
 
+  it('should not finish an upload again that another server finished', async () => {
+    const options = {s3ClientConfig, expirationPeriodInMilliseconds: 60_000}
+    const [store, other] = [new S3Store(options), new S3Store(options)]
+    const id = shared.testId('finished-elsewhere')
+    await store.create(new Upload({id, size: 5, offset: 0}))
+    // Now this server has the state of the upload in its cache.
+    assert.equal((await store.getUpload(id)).offset, 0)
+    await other.write(Readable.from([Buffer.from('hello')]), id, 0)
+
+    const upload = await store.getUpload(id)
+    assert.equal(upload.offset, 5)
+    assert.equal(upload.needsCompletion, false)
+  })
+
   it('should still report a finished upload after its deadline if completeMetadata failed', async () => {
     const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
     const id = shared.testId('head-after-deadline')

@@ -970,24 +970,12 @@ export class S3Store extends DataStore {
         throw error
       }
 
-      // If expiration tags are used and `.info` still records completion as pending, HEAD retries
-      // `completeMetadata`. `create` marked the file of this upload, so an aborted upload does not
-      // match, even if an older file has its ID. After its deadline HEAD would refuse the upload,
-      // although it is finished.
-      const {creation_date} = metadata.file
-      const needsCompletion =
-        this.shouldUseExpirationTags() &&
-        metadata['tus-completed'] === 'false' &&
-        creation_date !== undefined &&
-        Date.now() <= this.getExpirationDate(creation_date).getTime() &&
-        (await this.headObject(id))?.Metadata?.['tus-created'] === creation_date
-
       // Assume a missing multipart upload is complete for compatibility.
       return new Upload({
         ...metadata.file,
         offset: metadata.file.size as number,
         size: metadata.file.size,
-        needsCompletion,
+        needsCompletion: await this.hasPendingCompletion(id, metadata),
         metadata: metadata.file.metadata,
         storage: metadata.file.storage,
       })
@@ -1003,6 +991,28 @@ export class S3Store extends DataStore {
       needsCompletion: offset === metadata.file.size,
       storage: metadata.file.storage,
     })
+  }
+
+  /**
+   * Whether S3 assembled the file of this upload, but `completeMetadata` failed after that.
+   * Only known with expiration tags, and only for uploads that recorded it in `.info`.
+   */
+  private async hasPendingCompletion(id: string, metadata: MetadataValue) {
+    const isPending = (value: MetadataValue) => value['tus-completed'] === 'false'
+    if (!this.shouldUseExpirationTags() || !isPending(metadata)) return false
+
+    // Another server can have finished the upload since this one cached `.info`.
+    await this.clearCache(id)
+    const {creation_date} = metadata.file
+    if (!creation_date || !isPending(await this.getMetadata(id))) return false
+
+    // `create` marked the file of this upload, so an aborted upload does not match, even if an
+    // older file has its ID.
+    const object = await this.headObject(id)
+    if (object?.Metadata?.['tus-created'] !== creation_date) return false
+
+    // After its deadline HEAD would refuse the upload, although it is finished.
+    return Date.now() <= this.getExpirationDate(creation_date).getTime()
   }
 
   public async declareUploadLength(file_id: string, upload_length: number) {
