@@ -642,6 +642,175 @@ describe('S3DataStore', () => {
     assert.deepEqual(TagSet, [{Key: 'Tus-Completed', Value: 'true'}])
   })
 
+  it('should repair the completion tag on HEAD after completeMetadata failed', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
+    const id = shared.testId('head-repair-tag')
+    const onUploadFinish = sinon.spy(async () => {})
+    const server = new TusServer({path: '/files', datastore: store, onUploadFinish})
+    const head = () =>
+      server.handleWeb(
+        new Request(`http://localhost/files/${id}`, {
+          method: 'HEAD',
+          headers: {'Tus-Resumable': '1.0.0'},
+        })
+      )
+    await store.create(new Upload({id, size: 5, offset: 0}))
+    // @ts-expect-error protected property
+    const client: S3 = store.client
+
+    // First fail multipart completion on PATCH so HEAD performs recovery, then fail completeMetadata.
+    const completeMultipart = sinon
+      .stub(client, 'completeMultipartUpload')
+      .rejects(new Error('transient'))
+    await assert.rejects(store.write(Readable.from([Buffer.from('hello')]), id, 0))
+    completeMultipart.restore()
+
+    // @ts-expect-error protected method
+    const completeMetadata = sinon.stub(store, 'completeMetadata').rejects(new Error('x'))
+    assert.equal((await head()).status, 500)
+    assert.equal(onUploadFinish.callCount, 0)
+    completeMetadata.restore()
+
+    // Next HEAD should repair the Tus-Completed tag and run onUploadFinish once.
+    const completeSpy = sinon.spy(
+      store as unknown as {completeMetadata: (upload: Upload) => Promise<void>},
+      'completeMetadata'
+    )
+    const repaired = await head()
+    assert.equal(repaired.status, 200)
+    assert.equal(repaired.headers.get('Upload-Offset'), '5')
+    assert.equal(completeSpy.callCount, 1)
+    assert.equal(onUploadFinish.callCount, 1)
+
+    const {TagSet} = await client.getObjectTagging({
+      Bucket: s3ClientConfig.bucket,
+      Key: `${id}.info`,
+    })
+    assert.deepEqual(TagSet, [{Key: 'Tus-Completed', Value: 'true'}])
+
+    // A further HEAD is read-only and does not re-write metadata or re-run the hook.
+    const followUp = await head()
+    assert.equal(followUp.status, 200)
+    assert.equal(completeSpy.callCount, 1)
+    assert.equal(onUploadFinish.callCount, 1)
+  })
+
+  it('should not finish an upload again that another server finished', async () => {
+    const options = {s3ClientConfig, expirationPeriodInMilliseconds: 60_000}
+    const [store, other] = [new S3Store(options), new S3Store(options)]
+    const id = shared.testId('finished-elsewhere')
+    await store.create(new Upload({id, size: 5, offset: 0}))
+    // Now this server has the state of the upload in its cache.
+    assert.equal((await store.getUpload(id)).offset, 0)
+    await other.write(Readable.from([Buffer.from('hello')]), id, 0)
+
+    const upload = await store.getUpload(id)
+    assert.equal(upload.offset, 5)
+    assert.equal(upload.needsCompletion, false)
+  })
+
+  it('should use the new state if another server replaced or changed the upload', async () => {
+    const options = {s3ClientConfig, expirationPeriodInMilliseconds: 60_000}
+    const [store, other] = [new S3Store(options), new S3Store(options)]
+    const id = shared.testId('changed-elsewhere')
+    await store.create(new Upload({id, offset: 0}))
+    await store.getUpload(id)
+
+    // The other server learns the length, but fails after S3 assembled the file.
+    await other.declareUploadLength(id, 5)
+    // @ts-expect-error protected method
+    const completeMetadata = sinon.stub(other, 'completeMetadata').rejects(new Error('x'))
+    await assert.rejects(other.write(Readable.from([Buffer.from('hello')]), id, 0))
+    completeMetadata.restore()
+    const pending = await store.getUpload(id)
+    assert.deepEqual([pending.size, pending.offset], [5, 5])
+    assert.equal(pending.needsCompletion, true)
+
+    // Then it finishes the upload, and aborts a new one with the same ID.
+    await other.write(Readable.from([]), id, 5)
+    await sleep(5)
+    await other.create(new Upload({id, size: 5, offset: 0}))
+    assert.equal((await store.getUpload(id)).offset, 0)
+    // @ts-expect-error protected method
+    const {'upload-id': UploadId} = await other.getMetadata(id)
+    // @ts-expect-error protected property
+    await other.client.abortMultipartUpload({
+      Bucket: s3ClientConfig.bucket,
+      Key: id,
+      UploadId,
+    })
+    assert.equal((await store.getUpload(id)).needsCompletion, false)
+  })
+
+  it('should not find an upload that another server removed', async () => {
+    const options = {s3ClientConfig, expirationPeriodInMilliseconds: 60_000}
+    const [store, other] = [new S3Store(options), new S3Store(options)]
+    const id = shared.testId('removed-elsewhere')
+    await store.create(new Upload({id, size: 5, offset: 0}))
+    await store.getUpload(id)
+    await other.remove(id)
+    await assert.rejects(store.getUpload(id), ERRORS.FILE_NOT_FOUND)
+  })
+
+  it('should still report a finished upload after its deadline if completeMetadata failed', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
+    const id = shared.testId('head-after-deadline')
+    await store.create(new Upload({id, size: 5, offset: 0}))
+    // @ts-expect-error protected method
+    sinon.stub(store, 'completeMetadata').rejects(new Error('x'))
+    await assert.rejects(store.write(Readable.from([Buffer.from('hello')]), id, 0))
+    assert.equal((await store.getUpload(id)).needsCompletion, true)
+
+    // @ts-expect-error protected property
+    store.expirationPeriodInMilliseconds = 1
+    // @ts-expect-error protected property
+    sinon.stub(store.client, 'headObject').rejects(new Error('timeout'))
+    const response = await new TusServer({path: '/files', datastore: store}).handleWeb(
+      new Request(`http://localhost/files/${id}`, {
+        method: 'HEAD',
+        headers: {'Tus-Resumable': '1.0.0'},
+      })
+    )
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('Upload-Offset'), '5')
+  })
+
+  for (const size of [5, undefined]) {
+    it(`should not mark an aborted upload of size ${size} as needing completion on HEAD`, async () => {
+      const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
+      const id = shared.testId(`aborted-no-repair-${size}`)
+      await store.create(new Upload({id, size, offset: 0}))
+      // @ts-expect-error protected method
+      const {'upload-id': UploadId} = await store.getMetadata(id)
+      // @ts-expect-error protected property
+      await store.client.abortMultipartUpload({
+        Bucket: s3ClientConfig.bucket,
+        Key: id,
+        UploadId,
+      })
+
+      const upload = await store.getUpload(id)
+      assert.equal(upload.needsCompletion, false)
+    })
+  }
+
+  it('should not mark an aborted upload as needing completion if an older file has its name', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 60_000})
+    const id = shared.testId('aborted-replacement')
+    const {bucket: Bucket} = s3ClientConfig
+    // @ts-expect-error protected property
+    const {client} = store
+    await store.create(new Upload({id, size: 5, offset: 0}))
+    await store.write(Readable.from([Buffer.from('older')]), id, 0)
+    await store.create(new Upload({id, size: 5, offset: 0}))
+    // @ts-expect-error protected method
+    const {'upload-id': UploadId} = await store.getMetadata(id)
+    await client.abortMultipartUpload({Bucket, Key: id, UploadId})
+
+    const upload = await store.getUpload(id)
+    assert.equal(upload.needsCompletion, false)
+  })
+
   for (const abortsFinished of [false, true]) {
     describe(`removing an upload, S3 ${abortsFinished ? 'accepts' : 'refuses'} to abort a finished one`, () => {
       const {bucket: Bucket} = s3ClientConfig
