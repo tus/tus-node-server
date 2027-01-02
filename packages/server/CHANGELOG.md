@@ -1,5 +1,12 @@
 # @tus/server
 
+## 2.4.19
+
+### Patch Changes
+
+- a07c7e5: Always close the stored file when a `GET` request fails or is cancelled, and respond with a 500 to responses with invalid headers
+- a07c7e5: Fix the 500 response for downloads of uploads whose `filename` has characters outside Latin-1
+
 ## 2.4.18
 
 ### Patch Changes
