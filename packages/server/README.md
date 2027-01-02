@@ -158,11 +158,15 @@ uploads using a single server. When running multiple instances of the server, yo
 provide a locker implementation that is shared between all instances (such as a
 `RedisLocker`).
 
+In a custom locker, `lock()` must reject with `ERRORS.ERR_LOCK_TIMEOUT` from `@tus/server`
+if it cannot get the lock in time.
+
 #### `options.disableTerminationForFinishedUploads`
 
 Disallow the
 [termination extension](https://tus.io/protocols/resumable-upload#termination) for
-finished uploads. (`boolean`)
+finished uploads. By default, a `DELETE` request for a finished upload deletes the stored
+file. (`boolean`)
 
 #### `options.onUploadCreate`
 
@@ -233,6 +237,9 @@ Use this to integrate into your existing Node.js server.
 
 This handler converts `http.IncomingMessage`/`http.ServerResponse` to `Request`/`Response`.
 You can still access the Node.js versions via `req.runtime.node.req`/`req.runtime.node.res` in the hooks.
+
+The `X-HTTP-Method-Override` header replaces the method of a request. If a proxy in front of
+the server blocks requests by their method, block this header there too.
 
 #### `server.handleWeb(req: Request)`
 
@@ -532,6 +539,8 @@ const tusServer = new Server({
   // `path` needs to match the route declared by the next file router
   // ie /api/upload
   path: "/api/upload",
+  // Optional: return `/path/id` as the upload URL, which works on both HTTP and HTTPS
+  relativeLocation: true,
   datastore: new FileStore({ directory: "./files" }),
 });
 
@@ -552,6 +561,8 @@ const server = new Server({
   // `path` needs to match the route declared by the next file router
   // ie /api/upload
   path: "/api/upload",
+  // Optional: return `/path/id` as the upload URL, which works on both HTTP and HTTPS
+  relativeLocation: true,
   datastore: new FileStore({ directory: "./files" }),
 });
 
@@ -576,6 +587,8 @@ import { FileStore } from "@tus/file-store";
 
 const tusServer = new Server({
   path: "/files",
+  // Optional: return `/path/id` as the upload URL, which works on both HTTP and HTTPS
+  relativeLocation: true,
   datastore: new FileStore({ directory: "./files" }),
 });
 
