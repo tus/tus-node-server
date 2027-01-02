@@ -117,7 +117,6 @@ export type ServerOptions = {
    * If an error is thrown, the HTTP request will be aborted, and the provided `body` and `status_code`
    * (or their fallbacks) will be sent to the client. This can be used to implement post-processing validation.
    * @param req - The incoming HTTP request.
-   * @param res - The HTTP response.
    * @param upload - The Upload object.
    */
   onUploadFinish?: (

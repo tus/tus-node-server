@@ -17,6 +17,7 @@
   - [Example: integrate tus into Fastify](#example-integrate-tus-into-fastify)
   - [Example: integrate tus into Next.js](#example-integrate-tus-into-nextjs)
   - [Example: validate metadata when an upload is created](#example-validate-metadata-when-an-upload-is-created)
+  - [Process a finished upload in a worker](#process-a-finished-upload-in-a-worker)
   - [Example: store files in custom nested directories](#example-store-files-in-custom-nested-directories)
   - [Example: use with Nginx](#example-use-with-nginx)
 - [Types](#types)
@@ -184,7 +185,7 @@ This can be used to implement validation of upload metadata or add headers.
 
 `onUploadFinish` will be invoked after an upload is completed but before a response is
 returned to the client
-(`(req, res, upload) => Promise<{ status_code?: number, headers?: Record<string, string | number>, body?: string }>`).
+(`(req, upload) => Promise<{ status_code?: number, headers?: Record<string, string | number>, body?: string } | void>`).
 
 - You can optionally return `status_code`, `headers` and `body` to modify the response.
   Note that the tus specification does not allow sending response body nor status code
@@ -200,6 +201,7 @@ for example when a client did not get the last response. This is also the only w
 again after it failed, until the upload expires. Do not rely on clients for that: many send
 a `HEAD` request first, see that all data was received, and consider the upload done.
 If your app must not miss an upload, also check for finished uploads in another way.
+See how to [recover a missed job with `FileStore`](#process-a-finished-upload-in-a-worker).
 
 With `@tus/s3-store`, that `HEAD` request also finishes the upload if S3 failed to do so before.
 It then runs this function, so `req` can be a `HEAD` request. The `status_code` and `headers` you
@@ -619,6 +621,72 @@ const server = new Server({
   },
 });
 ```
+
+### Process a finished upload in a worker
+
+To calculate a checksum, save the upload ID in `onUploadFinish` and read the file in
+a separate process. A second call for the same ID leaves both pending and finished
+work alone. If the worker stops before saving the checksum, it can read the file again.
+
+Use Node.js 24.24 or later with `@tus/server` and `@tus/file-store`. Save `checksums.mjs` in
+a private directory on one machine. Use the default `FileStore`, keep the files
+unchanged and never reuse an upload ID.
+
+```js
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { Server } from "@tus/server";
+import { FileStore } from "@tus/file-store";
+
+const store = new FileStore({ directory: "./files" });
+const db = new DatabaseSync("checksums.sqlite", { timeout: 1000 });
+db.exec("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, size INTEGER, sha256 TEXT)");
+const add = db.prepare("INSERT INTO jobs (id, size) VALUES (?, ?) ON CONFLICT(id) DO NOTHING");
+
+function enqueue({ id, size, offset }) {
+  if (size !== undefined && offset === size) add.run(id, size);
+}
+
+const mode = process.argv[2];
+if (mode === "serve") {
+  const server = new Server({
+    path: "/files",
+    datastore: store,
+    disableTerminationForFinishedUploads: true,
+    async onUploadFinish(req, upload) {
+      enqueue(upload);
+    },
+  });
+  server.listen({ host: "127.0.0.1", port: 1080 });
+} else if (mode === "work") {
+  const pending = db.prepare("SELECT id, size FROM jobs WHERE sha256 IS NULL");
+  const save = db.prepare("UPDATE jobs SET sha256 = ? WHERE id = ? AND sha256 IS NULL");
+  for (const { id, size } of pending.all()) {
+    const hash = createHash("sha256");
+    let bytes = 0;
+    for await (const chunk of store.read(id)) {
+      hash.update(chunk);
+      bytes += chunk.length;
+    }
+    if (bytes !== size) throw new Error(`Size changed for ${id}`);
+    save.run(hash.digest("hex"), id);
+  }
+} else if (mode === "repair") {
+  for (const id of await store.configstore.list()) {
+    enqueue(await store.getUpload(id));
+  }
+}
+```
+
+Run `node checksums.mjs serve` and upload a file. In the same directory, run
+`node checksums.mjs work` to process the current batch. Run one worker at a time.
+In SQLite, `SELECT id, sha256 FROM jobs` shows `NULL` until the checksum is saved.
+
+If the server stopped between storing the bytes and saving the job, stop uploads
+and run `node checksums.mjs repair` with the server off, then run the worker.
+This scans the uploads in the default file store. Use it for a small store where
+all complete uploads are eligible. If your app checks or approves files, apply
+the same checks during repair. A new upload ID creates a separate job.
 
 ### Example: access control
 
