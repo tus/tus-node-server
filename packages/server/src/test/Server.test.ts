@@ -225,6 +225,31 @@ describe('Server', () => {
       }
     })
 
+    it('calls onResponseError if Node.js refuses a response header', async () => {
+      const seenErrors: unknown[] = []
+      const hookServer = new Server({
+        path: '/files',
+        datastore: new DataStore(),
+        onResponseError: async (_req, err) => {
+          seenErrors.push(err)
+          return {status_code: 502, body: 'invalid header mapped\n'}
+        },
+      })
+      hookServer.get('/files/bad-header', async () => {
+        return new Response('ok', {headers: {'X-Name': 'a\x7fb'}})
+      })
+      const httpServer = hookServer.listen(0, '127.0.0.1')
+      try {
+        await request(httpServer)
+          .get('/files/bad-header')
+          .expect(502, 'invalid header mapped\n')
+        assert.equal(seenErrors.length, 1)
+        assert.ok(seenErrors[0] instanceof Error)
+      } finally {
+        httpServer.close()
+      }
+    })
+
     it('keeps response headers behind middleware that wraps writeHead', async () => {
       server.get('/cookies', () => {
         const headers = new Headers({Location: '/somewhere'})

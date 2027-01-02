@@ -146,7 +146,6 @@ export class Server extends EventEmitter {
       }
     } catch (error) {
       // Node.js refuses some characters which `Headers` accepts.
-      log('Unexpected error', error)
       await body?.cancel().catch(() => {})
       for (const name of headers.keys()) res.removeHeader(name)
       const fallbackHeaders = new Headers()
@@ -160,10 +159,27 @@ export class Server extends EventEmitter {
           // Ignore any configured baseline header that Node.js also refuses.
         }
       }
+      let status_code: number = ERRORS.UNKNOWN_ERROR.status_code
+      let errorBody: string = ERRORS.UNKNOWN_ERROR.body
+      try {
+        ;({status_code, body: errorBody} = await this.mapResponseError(
+          request,
+          error as {status_code?: number; body?: string; message: string}
+        ))
+      } catch (hookError) {
+        log('Unexpected error in onResponseError', hookError)
+      }
+      const responseBody =
+        request.method === 'HEAD' ||
+        status_code === 204 ||
+        status_code === 205 ||
+        status_code === 304
+          ? null
+          : errorBody
       return sendNodeResponse(
         res,
-        new Response(request.method === 'HEAD' ? null : ERRORS.UNKNOWN_ERROR.body, {
-          status: ERRORS.UNKNOWN_ERROR.status_code,
+        new Response(responseBody, {
+          status: status_code,
         })
       )
     }
@@ -208,27 +224,7 @@ export class Server extends EventEmitter {
       body?: string
       message: string
     }) => {
-      let status_code = error.status_code || ERRORS.UNKNOWN_ERROR.status_code
-      let body = error.body
-      if (!body) {
-        body = ERRORS.UNKNOWN_ERROR.body
-        if (error.status_code) {
-          body += `${error.message || ''}\n`
-        } else {
-          // Nobody chose this text for clients. It can contain paths or details about the
-          // storage account.
-          log('Unexpected error', error)
-        }
-      }
-
-      if (this.options.onResponseError) {
-        const errorMapping = await this.options.onResponseError(req, error as Error)
-        if (errorMapping) {
-          status_code = errorMapping.status_code
-          body = errorMapping.body
-        }
-      }
-
+      const {status_code, body} = await this.mapResponseError(req, error)
       return this.write(
         context,
         headers,
@@ -345,6 +341,34 @@ export class Server extends EventEmitter {
       })
     }
     setMethod(req as Request)
+  }
+
+  private async mapResponseError(
+    req: Request | ServerRequest,
+    error: {status_code?: number; body?: string; message?: string}
+  ) {
+    let status_code = error.status_code || ERRORS.UNKNOWN_ERROR.status_code
+    let body = error.body
+    if (!body) {
+      body = ERRORS.UNKNOWN_ERROR.body
+      if (error.status_code) {
+        body += `${error.message || ''}\n`
+      } else {
+        // Nobody chose this text for clients. It can contain paths or details about the
+        // storage account.
+        log('Unexpected error', error)
+      }
+    }
+
+    if (this.options.onResponseError) {
+      const errorMapping = await this.options.onResponseError(req, error as Error)
+      if (errorMapping) {
+        status_code = errorMapping.status_code
+        body = errorMapping.body
+      }
+    }
+
+    return {status_code, body}
   }
 
   private setProtocolHeaders(req: Request | ServerRequest, headers: Headers) {
