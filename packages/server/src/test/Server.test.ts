@@ -225,6 +225,29 @@ describe('Server', () => {
       }
     })
 
+    it('keeps a HEAD error out of caches if Node.js refuses a response header', async () => {
+      const datastore = new DataStore()
+      sinon
+        .stub(datastore, 'getUpload')
+        .resolves(new Upload({id: '1', offset: 5, size: 5, needsCompletion: true}))
+      sinon.stub(datastore, 'write').resolves(5)
+      const httpServer = new Server({
+        path: '/files',
+        datastore,
+        onUploadFinish: async () => ({headers: {'X-Bad': 'a\x7fb'}}),
+        onResponseError: () => ({status_code: 404, body: 'gone'}),
+      }).listen(0, '127.0.0.1')
+      try {
+        const res = await request(httpServer)
+          .head('/files/1')
+          .set('Tus-Resumable', TUS_RESUMABLE)
+          .expect(404)
+        assert.equal(res.headers['cache-control'], 'no-store')
+      } finally {
+        httpServer.close()
+      }
+    })
+
     it('calls onResponseError if Node.js refuses a response header', async () => {
       const seenErrors: unknown[] = []
       const hookServer = new Server({

@@ -152,6 +152,10 @@ export class Server extends EventEmitter {
       if (request.method !== 'GET') {
         this.setProtocolHeaders(request, fallbackHeaders)
       }
+      // Like every other response to HEAD, this one must not be cached.
+      if (request.method === 'HEAD') {
+        fallbackHeaders.set('Cache-Control', 'no-store')
+      }
       for (const [name, value] of fallbackHeaders.entries()) {
         try {
           res.setHeader(name, value)
