@@ -68,6 +68,22 @@ describe('Metadata', () => {
     assert.deepStrictEqual(parse(stringify(obj)), obj)
   })
 
+  it('parses keys matching Object.prototype properties as own keys', () => {
+    const decoded = parse('constructor YnVpbGRlcg==,toString Zm9v,__proto__ c2FmZQ==')
+    assert.strictEqual(Object.hasOwn(decoded, 'constructor'), true)
+    assert.strictEqual(decoded.constructor, 'builder')
+    assert.strictEqual(Object.hasOwn(decoded, 'toString'), true)
+    assert.strictEqual(decoded.toString, 'foo')
+    assert.strictEqual(Object.hasOwn(decoded, '__proto__'), true)
+    assert.strictEqual(
+      Object.getOwnPropertyDescriptor(decoded, '__proto__')?.value,
+      'safe'
+    )
+    assert.strictEqual(Object.getPrototypeOf(decoded), Object.prototype)
+    // Duplicate prototype-named keys must still be rejected.
+    assert.throws(() => parse('constructor YnVpbGRlcg==,constructor YnVpbGRlcg=='))
+  })
+
   describe('verify invalid metadata string', () => {
     it('duplicate keys', () => {
       assert.throws(() => {

@@ -66,6 +66,27 @@ describe('AzureStore persisted metadata', () => {
     assert.deepStrictEqual(upload.metadata, metadata)
   })
 
+  it('decodes persisted metadata containing Object.prototype key names', async () => {
+    const storedUpload = JSON.stringify({
+      id: 'hook-metadata-upload',
+      offset: 0,
+      size: 5,
+      metadata: Metadata.stringify({constructor: 'builder'}),
+    })
+    const client = {
+      containerName: 'container',
+      getAppendBlobClient: () => ({
+        url: 'https://example.com/container/hook-metadata-upload',
+        getProperties: async () => ({contentLength: 0, metadata: {upload: storedUpload}}),
+      }),
+    } as unknown as ContainerClient
+    const store = new AzureStore({client})
+    const upload = await store.getUpload('hook-metadata-upload')
+
+    assert.strictEqual(Object.hasOwn(upload.metadata ?? {}, 'constructor'), true)
+    assert.strictEqual(upload.metadata?.constructor, 'builder')
+  })
+
   for (const [name, result, error] of [
     ['a missing blob', {errorCode: 'BlobNotFound'}, ERRORS.FILE_NOT_FOUND],
     ['a missing container', {errorCode: 'ContainerNotFound'}, ERRORS.UNKNOWN_ERROR],

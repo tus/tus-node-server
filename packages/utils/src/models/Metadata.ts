@@ -44,10 +44,15 @@ export function parse(str?: string) {
     if (
       ((tokens.length === 1 && validateKey(key)) ||
         (tokens.length === 2 && validateKey(key) && validateValue(value))) &&
-      !(key in meta)
+      !Object.hasOwn(meta, key)
     ) {
       const decodedValue = value ? Buffer.from(value, 'base64').toString('utf8') : null
-      meta[key] = decodedValue
+      Object.defineProperty(meta, key, {
+        value: decodedValue,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      })
     } else {
       throw new Error('Metadata string is not valid')
     }
