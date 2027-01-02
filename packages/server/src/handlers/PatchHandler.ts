@@ -1,4 +1,5 @@
 import debug from 'debug'
+import type {ServerRequest} from 'srvx'
 
 import {BaseHandler} from './BaseHandler.js'
 
@@ -123,7 +124,8 @@ export class PatchHandler extends BaseHandler {
           // The upload has its length now. If the request was stopped after its end, still finish it.
           isBodyRead && context.signal.aborted
             ? {...context, signal: new AbortController().signal}
-            : context
+            : context,
+          (req as ServerRequest).runtime?.node ? undefined : req.signal
         )
 
         // If the write was cut short after the upload expired (for example by

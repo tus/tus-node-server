@@ -347,6 +347,7 @@ describe('Server', () => {
       const {started} = stubWriteUntilEnd(datastore)
       const locker = new MemoryLocker()
       const client = new AbortController()
+      const cancel = sinon.spy()
 
       const response = new Server({path: '/files', datastore, locker}).handleWeb(
         new Request('http://localhost/files/web-abort', {
@@ -362,6 +363,7 @@ describe('Server', () => {
             start(controller) {
               controller.enqueue(Buffer.from('chunk'))
             },
+            cancel,
           }),
           signal: client.signal,
         })
@@ -374,7 +376,55 @@ describe('Server', () => {
       assert.ok(res, 'the request should not wait for the rest of the body')
       assert.equal(res.headers.get('Upload-Offset'), '5')
       assert.equal(locker.locks.size, 0)
+      assert.equal(cancel.calledOnce, true)
     })
+
+    it('should cancel the body of an aborted handleWeb request that is not valid', async () => {
+      const cancel = sinon.spy()
+      const response = await new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+      }).handleWeb(
+        new Request('http://localhost/files/1', {
+          method: 'PATCH',
+          duplex: 'half',
+          body: new ReadableStream({cancel}),
+          signal: AbortSignal.abort(),
+        })
+      )
+      assert.equal(response.status, 412)
+      assert.equal(cancel.calledOnce, true)
+    })
+
+    for (const moment of ['before the lock', 'before the write']) {
+      it(`should cancel the body of a handleWeb request that is aborted ${moment}`, async () => {
+        const client = new AbortController()
+        const cancel = sinon.spy()
+        const server = new Server({
+          path: '/files',
+          datastore: new FileStore({directory}),
+          onUploadCreate: async () => {
+            if (moment === 'before the lock') client.abort()
+            return {}
+          },
+        })
+        server.on(EVENTS.POST_CREATE, () => client.abort())
+        await server.handleWeb(
+          new Request('http://localhost/files', {
+            method: 'POST',
+            headers: {
+              'Tus-Resumable': TUS_RESUMABLE,
+              'Upload-Length': '10',
+              'Content-Type': 'application/offset+octet-stream',
+            },
+            duplex: 'half',
+            body: new ReadableStream({cancel}),
+            signal: client.signal,
+          })
+        )
+        assert.equal(cancel.calledOnce, true)
+      })
+    }
 
     it('should not take a lock for a handleWeb request that was aborted before', async () => {
       const datastore = new DataStore()

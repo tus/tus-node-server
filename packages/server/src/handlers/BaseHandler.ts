@@ -147,7 +147,8 @@ export class BaseHandler extends EventEmitter {
     webStream: ReadableStream | null,
     upload: Upload,
     maxFileSize: number,
-    context: CancellationContext
+    context: CancellationContext,
+    webAbortSignal?: AbortSignal
   ) {
     // Abort early if the operation has been cancelled.
     if (context.signal.aborted) {
@@ -183,6 +184,12 @@ export class BaseHandler extends EventEmitter {
       // A source error may have already destroyed the proxy stream, end only if still active.
       if (!proxy.destroyed) {
         proxy.end()
+      }
+
+      // Cancel the Web request body when its own signal aborted so producers can release resources.
+      // Node requests are excluded because destroying their adapter closes the HTTP socket.
+      if (webAbortSignal?.aborted) {
+        nodeStream.destroy()
       }
     }
     context.signal.addEventListener('abort', onAbort, {once: true})

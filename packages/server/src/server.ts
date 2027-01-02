@@ -160,7 +160,13 @@ export class Server extends EventEmitter {
   }
 
   async handleWeb(req: Request): Promise<Response> {
-    return this.handler(req)
+    const res = await this.handler(req)
+    // If the request was aborted before the write began, nothing has cancelled the body yet.
+    // This rejects when the write did begin, which then cancels the body itself.
+    if (!(req as ServerRequest).runtime?.node && req.signal?.aborted) {
+      req.body?.cancel().catch(() => {})
+    }
+    return res
   }
 
   private async handler(req: Request | ServerRequest) {
