@@ -185,6 +185,94 @@ describe('Server', () => {
       }
     })
 
+    it('keeps CORS and Tus-Resumable headers if Node.js refuses a PATCH response header', async () => {
+      const origin = 'https://app.example.com'
+      const hookServer = new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+        allowedOrigins: [origin],
+        allowedCredentials: true,
+        onUploadFinish: async () => ({
+          headers: {'X-Bad': 'a\x7fb'},
+        }),
+      })
+      const httpServer = hookServer.listen(0, '127.0.0.1')
+      try {
+        const created = await request(httpServer)
+          .post('/files')
+          .set('Origin', origin)
+          .set('Tus-Resumable', TUS_RESUMABLE)
+          .set('Upload-Length', '5')
+          .expect(201)
+        const locPath = new URL(created.headers.location).pathname
+
+        const res = await request(httpServer)
+          .patch(locPath)
+          .set('Origin', origin)
+          .set('Tus-Resumable', TUS_RESUMABLE)
+          .set('Upload-Offset', '0')
+          .set('Content-Type', 'application/offset+octet-stream')
+          .send('hello')
+          .expect(500)
+
+        assert.equal(res.headers['tus-resumable'], TUS_RESUMABLE)
+        assert.equal(res.headers['access-control-allow-origin'], origin)
+        assert.equal(res.headers['access-control-allow-credentials'], 'true')
+        assert.ok(res.headers['access-control-expose-headers'])
+        assert.equal(res.headers['x-bad'], undefined)
+      } finally {
+        httpServer.close()
+      }
+    })
+
+    it('keeps a HEAD error out of caches if Node.js refuses a response header', async () => {
+      const datastore = new DataStore()
+      sinon
+        .stub(datastore, 'getUpload')
+        .resolves(new Upload({id: '1', offset: 5, size: 5, needsCompletion: true}))
+      sinon.stub(datastore, 'write').resolves(5)
+      const httpServer = new Server({
+        path: '/files',
+        datastore,
+        onUploadFinish: async () => ({headers: {'X-Bad': 'a\x7fb'}}),
+        onResponseError: () => ({status_code: 404, body: 'gone'}),
+      }).listen(0, '127.0.0.1')
+      try {
+        const res = await request(httpServer)
+          .head('/files/1')
+          .set('Tus-Resumable', TUS_RESUMABLE)
+          .expect(404)
+        assert.equal(res.headers['cache-control'], 'no-store')
+      } finally {
+        httpServer.close()
+      }
+    })
+
+    it('calls onResponseError if Node.js refuses a response header', async () => {
+      const seenErrors: unknown[] = []
+      const hookServer = new Server({
+        path: '/files',
+        datastore: new DataStore(),
+        onResponseError: async (_req, err) => {
+          seenErrors.push(err)
+          return {status_code: 502, body: 'invalid header mapped\n'}
+        },
+      })
+      hookServer.get('/files/bad-header', async () => {
+        return new Response('ok', {headers: {'X-Name': 'a\x7fb'}})
+      })
+      const httpServer = hookServer.listen(0, '127.0.0.1')
+      try {
+        await request(httpServer)
+          .get('/files/bad-header')
+          .expect(502, 'invalid header mapped\n')
+        assert.equal(seenErrors.length, 1)
+        assert.ok(seenErrors[0] instanceof Error)
+      } finally {
+        httpServer.close()
+      }
+    })
+
     it('keeps response headers behind middleware that wraps writeHead', async () => {
       server.get('/cookies', () => {
         const headers = new Headers({Location: '/somewhere'})
@@ -347,6 +435,7 @@ describe('Server', () => {
       const {started} = stubWriteUntilEnd(datastore)
       const locker = new MemoryLocker()
       const client = new AbortController()
+      const cancel = sinon.spy()
 
       const response = new Server({path: '/files', datastore, locker}).handleWeb(
         new Request('http://localhost/files/web-abort', {
@@ -362,6 +451,7 @@ describe('Server', () => {
             start(controller) {
               controller.enqueue(Buffer.from('chunk'))
             },
+            cancel,
           }),
           signal: client.signal,
         })
@@ -374,7 +464,55 @@ describe('Server', () => {
       assert.ok(res, 'the request should not wait for the rest of the body')
       assert.equal(res.headers.get('Upload-Offset'), '5')
       assert.equal(locker.locks.size, 0)
+      assert.equal(cancel.calledOnce, true)
     })
+
+    it('should cancel the body of an aborted handleWeb request that is not valid', async () => {
+      const cancel = sinon.spy()
+      const response = await new Server({
+        path: '/files',
+        datastore: new FileStore({directory}),
+      }).handleWeb(
+        new Request('http://localhost/files/1', {
+          method: 'PATCH',
+          duplex: 'half',
+          body: new ReadableStream({cancel}),
+          signal: AbortSignal.abort(),
+        })
+      )
+      assert.equal(response.status, 412)
+      assert.equal(cancel.calledOnce, true)
+    })
+
+    for (const moment of ['before the lock', 'before the write']) {
+      it(`should cancel the body of a handleWeb request that is aborted ${moment}`, async () => {
+        const client = new AbortController()
+        const cancel = sinon.spy()
+        const server = new Server({
+          path: '/files',
+          datastore: new FileStore({directory}),
+          onUploadCreate: async () => {
+            if (moment === 'before the lock') client.abort()
+            return {}
+          },
+        })
+        server.on(EVENTS.POST_CREATE, () => client.abort())
+        await server.handleWeb(
+          new Request('http://localhost/files', {
+            method: 'POST',
+            headers: {
+              'Tus-Resumable': TUS_RESUMABLE,
+              'Upload-Length': '10',
+              'Content-Type': 'application/offset+octet-stream',
+            },
+            duplex: 'half',
+            body: new ReadableStream({cancel}),
+            signal: client.signal,
+          })
+        )
+        assert.equal(cancel.calledOnce, true)
+      })
+    }
 
     it('should not take a lock for a handleWeb request that was aborted before', async () => {
       const datastore = new DataStore()
@@ -512,6 +650,41 @@ describe('Server', () => {
       } finally {
         expiringListener.close()
       }
+    })
+
+    it('HEAD error responses in handleWeb should have a null body', async () => {
+      const datastore = new DataStore()
+      sinon
+        .stub(datastore, 'getUpload')
+        .resolves(new Upload({id: '1234', offset: 5, size: 5, needsCompletion: true}))
+      sinon.stub(datastore, 'write').resolves(5)
+      const onResponseError = sinon.stub().resolves({status_code: 422, body: 'invalid'})
+      const headServer = new Server({
+        path: '/files',
+        datastore,
+        onUploadFinish: async () => {
+          throw {status_code: 422, body: 'invalid'}
+        },
+        onResponseError,
+      })
+
+      const hookFail = await headServer.handleWeb(
+        new Request('http://localhost/files/1234', {
+          method: 'HEAD',
+          headers: {'Tus-Resumable': TUS_RESUMABLE},
+        })
+      )
+      assert.equal(hookFail.status, 422)
+      assert.equal(hookFail.headers.get('Tus-Resumable'), TUS_RESUMABLE)
+      assert.equal(hookFail.headers.get('Cache-Control'), 'no-store')
+      assert.equal(hookFail.body, null)
+      assert.equal(onResponseError.calledOnce, true)
+
+      const missingHeader = await headServer.handleWeb(
+        new Request('http://localhost/files/1234', {method: 'HEAD'})
+      )
+      assert.equal(missingHeader.status, 412)
+      assert.equal(missingHeader.body, null)
     })
 
     it('POST should require Upload-Length header', (done) => {
@@ -1104,7 +1277,8 @@ describe('Server', () => {
       assert.equal(await server.cleanUpExpiredUploads(), 1)
 
       const response = await patch
-      assert.equal(response.headers.get('upload-offset'), '4')
+      assert.equal(response.status, 410)
+      assert.equal(response.headers.get('upload-offset'), null)
       assert.equal(onUploadFinish.called, false)
       await assert.rejects(datastore.getUpload(upload.id), {status_code: 404})
     })

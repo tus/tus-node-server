@@ -146,13 +146,44 @@ export class Server extends EventEmitter {
       }
     } catch (error) {
       // Node.js refuses some characters which `Headers` accepts.
-      log('Unexpected error', error)
       await body?.cancel().catch(() => {})
       for (const name of headers.keys()) res.removeHeader(name)
+      const fallbackHeaders = new Headers()
+      if (request.method !== 'GET') {
+        this.setProtocolHeaders(request, fallbackHeaders)
+      }
+      // Like every other response to HEAD, this one must not be cached.
+      if (request.method === 'HEAD') {
+        fallbackHeaders.set('Cache-Control', 'no-store')
+      }
+      for (const [name, value] of fallbackHeaders.entries()) {
+        try {
+          res.setHeader(name, value)
+        } catch {
+          // Ignore any configured baseline header that Node.js also refuses.
+        }
+      }
+      let status_code: number = ERRORS.UNKNOWN_ERROR.status_code
+      let errorBody: string = ERRORS.UNKNOWN_ERROR.body
+      try {
+        ;({status_code, body: errorBody} = await this.mapResponseError(
+          request,
+          error as {status_code?: number; body?: string; message: string}
+        ))
+      } catch (hookError) {
+        log('Unexpected error in onResponseError', hookError)
+      }
+      const responseBody =
+        request.method === 'HEAD' ||
+        status_code === 204 ||
+        status_code === 205 ||
+        status_code === 304
+          ? null
+          : errorBody
       return sendNodeResponse(
         res,
-        new Response(ERRORS.UNKNOWN_ERROR.body, {
-          status: ERRORS.UNKNOWN_ERROR.status_code,
+        new Response(responseBody, {
+          status: status_code,
         })
       )
     }
@@ -160,7 +191,13 @@ export class Server extends EventEmitter {
   }
 
   async handleWeb(req: Request): Promise<Response> {
-    return this.handler(req)
+    const res = await this.handler(req)
+    // If the request was aborted before the write began, nothing has cancelled the body yet.
+    // This rejects when the write did begin, which then cancels the body itself.
+    if (!(req as ServerRequest).runtime?.node && req.signal?.aborted) {
+      req.body?.cancel().catch(() => {})
+    }
+    return res
   }
 
   private async handler(req: Request | ServerRequest) {
@@ -191,28 +228,13 @@ export class Server extends EventEmitter {
       body?: string
       message: string
     }) => {
-      let status_code = error.status_code || ERRORS.UNKNOWN_ERROR.status_code
-      let body = error.body
-      if (!body) {
-        body = ERRORS.UNKNOWN_ERROR.body
-        if (error.status_code) {
-          body += `${error.message || ''}\n`
-        } else {
-          // Nobody chose this text for clients. It can contain paths or details about the
-          // storage account.
-          log('Unexpected error', error)
-        }
-      }
-
-      if (this.options.onResponseError) {
-        const errorMapping = await this.options.onResponseError(req, error as Error)
-        if (errorMapping) {
-          status_code = errorMapping.status_code
-          body = errorMapping.body
-        }
-      }
-
-      return this.write(context, headers, status_code, body)
+      const {status_code, body} = await this.mapResponseError(req, error)
+      return this.write(
+        context,
+        headers,
+        status_code,
+        req.method === 'HEAD' ? null : body
+      )
     }
 
     if (req.method === 'GET') {
@@ -222,31 +244,15 @@ export class Server extends EventEmitter {
       return res
     }
 
-    // The Tus-Resumable header MUST be included in every request and
-    // response except for OPTIONS requests. The value MUST be the version
-    // of the protocol used by the Client or the Server.
-    headers.set('Tus-Resumable', TUS_RESUMABLE)
-
-    // CORS must be set before the 412 and validation 400 returns below.
-    // Browsers otherwise treat those as a network failure and cannot read
-    // the status. GET still dispatches earlier and stays CORS-less.
-    const corsOrigin = this.getCorsOrigin(req.headers.get('origin'))
-    if (corsOrigin) {
-      headers.set('Access-Control-Allow-Origin', corsOrigin)
-    }
-    headers.set(
-      'Access-Control-Expose-Headers',
-      this.options.exposedHeaders?.length
-        ? [...HEADERS, this.options.exposedHeaders].join(', ')
-        : EXPOSED_HEADERS
-    )
-
-    if (this.options.allowedCredentials === true) {
-      headers.set('Access-Control-Allow-Credentials', 'true')
-    }
+    this.setProtocolHeaders(req, headers)
 
     if (req.method !== 'OPTIONS' && !req.headers.get('tus-resumable')) {
-      return this.write(context, headers, 412, 'Tus-Resumable Required\n')
+      return this.write(
+        context,
+        headers,
+        412,
+        req.method === 'HEAD' ? null : 'Tus-Resumable Required\n'
+      )
     }
 
     // Validate all required headers to adhere to the tus protocol
@@ -288,7 +294,7 @@ export class Server extends EventEmitter {
         context,
         headers,
         status,
-        `Invalid ${invalid_headers.join(' ')}\n`
+        req.method === 'HEAD' ? null : `Invalid ${invalid_headers.join(' ')}\n`
       )
     }
 
@@ -341,6 +347,59 @@ export class Server extends EventEmitter {
     setMethod(req as Request)
   }
 
+  private async mapResponseError(
+    req: Request | ServerRequest,
+    error: {status_code?: number; body?: string; message?: string}
+  ) {
+    let status_code = error.status_code || ERRORS.UNKNOWN_ERROR.status_code
+    let body = error.body
+    if (!body) {
+      body = ERRORS.UNKNOWN_ERROR.body
+      if (error.status_code) {
+        body += `${error.message || ''}\n`
+      } else {
+        // Nobody chose this text for clients. It can contain paths or details about the
+        // storage account.
+        log('Unexpected error', error)
+      }
+    }
+
+    if (this.options.onResponseError) {
+      const errorMapping = await this.options.onResponseError(req, error as Error)
+      if (errorMapping) {
+        status_code = errorMapping.status_code
+        body = errorMapping.body
+      }
+    }
+
+    return {status_code, body}
+  }
+
+  private setProtocolHeaders(req: Request | ServerRequest, headers: Headers) {
+    // The Tus-Resumable header MUST be included in every request and
+    // response except for OPTIONS requests. The value MUST be the version
+    // of the protocol used by the Client or the Server.
+    headers.set('Tus-Resumable', TUS_RESUMABLE)
+
+    // CORS must be set before the 412 and validation 400 returns below.
+    // Browsers otherwise treat those as a network failure and cannot read
+    // the status. GET still dispatches earlier and stays CORS-less.
+    const corsOrigin = this.getCorsOrigin(req.headers.get('origin'))
+    if (corsOrigin) {
+      headers.set('Access-Control-Allow-Origin', corsOrigin)
+    }
+    headers.set(
+      'Access-Control-Expose-Headers',
+      this.options.exposedHeaders?.length
+        ? [...HEADERS, this.options.exposedHeaders].join(', ')
+        : EXPOSED_HEADERS
+    )
+
+    if (this.options.allowedCredentials === true) {
+      headers.set('Access-Control-Allow-Credentials', 'true')
+    }
+  }
+
   private getCorsOrigin(origin?: string | null): string | null {
     const {allowedOrigins} = this.options
 
@@ -362,7 +421,12 @@ export class Server extends EventEmitter {
     return isOriginAllowed ? origin : (allowedOrigins[0] ?? null)
   }
 
-  async write(context: CancellationContext, headers: Headers, status: number, body = '') {
+  async write(
+    context: CancellationContext,
+    headers: Headers,
+    status: number,
+    body: string | null = ''
+  ) {
     const isAborted = context.signal.aborted
     const responseBody = status === 204 || status === 205 || status === 304 ? null : body
 

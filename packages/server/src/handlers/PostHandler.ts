@@ -1,4 +1,5 @@
 import debug from 'debug'
+import type {ServerRequest} from 'srvx'
 
 import {BaseHandler} from './BaseHandler.js'
 import {
@@ -128,7 +129,13 @@ export class PostHandler extends BaseHandler {
       // The request MIGHT include a Content-Type header when using creation-with-upload extension
       if (validateHeader('content-type', req.headers.get('content-type'))) {
         const bodyMaxSize = await this.calculateMaxBodySize(req, upload, maxFileSize)
-        const newOffset = await this.writeToStore(req.body, upload, bodyMaxSize, context)
+        const newOffset = await this.writeToStore(
+          req.body,
+          upload,
+          bodyMaxSize,
+          context,
+          (req as ServerRequest).runtime?.node ? undefined : req.signal
+        )
 
         responseData.headers['Upload-Offset'] = newOffset.toString()
         isFinal = newOffset === Number.parseInt(upload_length as string, 10)
