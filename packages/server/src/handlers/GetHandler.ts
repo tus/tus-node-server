@@ -1,3 +1,5 @@
+import type stream from 'node:stream'
+
 import {BaseHandler} from './BaseHandler.js'
 import {type CancellationContext, ERRORS, type Upload} from '@tus/utils'
 
@@ -88,18 +90,53 @@ export class GetHandler extends BaseHandler {
       throw ERRORS.FILE_NOT_FOUND
     }
 
+    // Setting a header throws if its value has characters which are not allowed. So do this
+    // before the store opens the file, because nothing would close it then. An error response
+    // uses `headers` too, and must not get these.
     const {contentType, contentDisposition} = this.filterContentType(stats)
+    const fileHeaders = new Headers(headers)
+    fileHeaders.set('Content-Length', stats.offset.toString())
+    fileHeaders.set('Content-Type', contentType)
+    fileHeaders.set('Content-Disposition', contentDisposition)
 
     const lock = await this.acquireLock(req, id, context)
+    let file: stream.Readable | undefined
     try {
       // @ts-expect-error exists if supported
-      const fileStream = await this.store.read(id)
-      headers.set('Content-Length', stats.offset.toString())
-      headers.set('Content-Type', contentType)
-      headers.set('Content-Disposition', contentDisposition)
-      return new Response(fileStream, {headers, status: 200})
+      const opened: stream.Readable | Promise<stream.Readable> = this.store.read(id)
+      file = 'on' in opened ? opened : await opened
+      // Nothing else listens for errors until the response is sent, which is after the
+      // unlock. Without a listener, an error before that would stop the process.
+      file.on('error', (error) => file?.destroy(error))
     } finally {
-      await lock.unlock()
+      try {
+        await lock.unlock()
+      } catch (error) {
+        file?.destroy()
+        // biome-ignore lint/correctness/noUnsafeFinally: as if nothing was caught
+        throw error
+      }
+    }
+
+    return new Response(this.closeOnCancel(file), {headers: fileHeaders, status: 200})
+  }
+
+  /**
+   * Let the body of a response close the file if it is cancelled before anything was read.
+   * The iterator of a stream itself only does that once reading has started.
+   */
+  private closeOnCancel(file: stream.Readable): AsyncIterable<Uint8Array> {
+    return {
+      [Symbol.asyncIterator]() {
+        const chunks = file[Symbol.asyncIterator]()
+        return {
+          next: () => chunks.next(),
+          async return() {
+            file.destroy()
+            return {done: true, value: undefined}
+          },
+        }
+      },
     }
   }
 
@@ -140,7 +177,17 @@ export class GetHandler extends BaseHandler {
 
     // Add a filename to Content-Disposition if one is available in the metadata
     if (filename) {
-      contentDisposition += `; filename=${this.quote(filename)}`
+      const asciiFilename = filename.replace(/[^\x20-\x7e]/gu, '_')
+      contentDisposition += `; filename=${this.quote(asciiFilename)}`
+
+      // A header can't hold every character, so the real name goes in `filename*`
+      // See https://datatracker.ietf.org/doc/html/rfc6266#section-5
+      if (asciiFilename !== filename) {
+        contentDisposition += `; filename*=UTF-8''${encodeURIComponent(filename).replace(
+          /['()*]/g,
+          (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`
+        )}`
+      }
     }
 
     return {

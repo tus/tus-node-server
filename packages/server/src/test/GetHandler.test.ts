@@ -7,7 +7,7 @@ import stream from 'node:stream'
 import sinon from 'sinon'
 
 import {GetHandler} from '../handlers/GetHandler.js'
-import {type CancellationContext, DataStore, Upload} from '@tus/utils'
+import {type CancellationContext, DataStore, type Locker, Upload} from '@tus/utils'
 import {FileStore} from '@tus/file-store'
 import {MemoryLocker} from '@tus/server'
 import {createContext} from './utils.js'
@@ -110,6 +110,81 @@ describe('GetHandler', () => {
     })
   })
 
+  describe('file streams', () => {
+    it('does not open the file if a header is invalid', async () => {
+      const store = sinon.createStubInstance(FileStore)
+      const metadata = {filetype: 'text/plain; a="\u732b"'}
+      store.getUpload.resolves(new Upload({id: '1234', offset: 5, size: 5, metadata}))
+      const handler = new GetHandler(store, serverOptions)
+      req = new Request(`http://localhost${path}/1234`, {method: 'GET'})
+      await assert.rejects(() => handler.send(req, context), TypeError)
+      assert.equal(store.read.callCount, 0)
+    })
+
+    const slowLocker = (unlock: () => Promise<void>) => ({
+      newLock: () => ({lock: async () => {}, unlock}),
+    })
+    const wait = () => new Promise<void>((resolve) => setTimeout(resolve, 50))
+
+    const setup = (
+      locker: Locker,
+      file: stream.Readable = fs.createReadStream(import.meta.filename)
+    ) => {
+      const store = sinon.createStubInstance(FileStore)
+      store.getUpload.resolves(new Upload({id: '1234', offset: 5, size: 5}))
+      // @ts-expect-error can be any stream
+      store.read.returns(file)
+      req = new Request(`http://localhost${path}/1234`, {method: 'GET'})
+      return {handler: new GetHandler(store, {path, locker}), file, store}
+    }
+
+    it('fails only the response if the file cannot be opened while the lock is released', async () => {
+      const {handler} = setup(slowLocker(wait), fs.createReadStream('/does/not/exist'))
+      const response = await handler.send(req, context)
+      await assert.rejects(() => response.text(), {code: 'ENOENT'})
+    })
+
+    it('fails only the response if opening the file fails right away', async () => {
+      const file = new stream.PassThrough()
+      const {handler, store} = setup(slowLocker(wait), file)
+      // @ts-expect-error can be any stream
+      store.read.callsFake(() => {
+        queueMicrotask(() => file.emit('error', new Error('cannot open')))
+        return file
+      })
+      const response = await handler.send(req, context)
+      await assert.rejects(() => response.text(), /cannot open/)
+    })
+
+    it('leaves the headers for an error response alone if the file cannot be read', async () => {
+      const {handler, store} = setup(new MemoryLocker())
+      store.read.throws(new Error('cannot read'))
+      const headers = new Headers({'Tus-Resumable': '1.0.0'})
+      await assert.rejects(() => handler.send(req, context, headers), /cannot read/)
+      assert.deepEqual([...headers.keys()], ['tus-resumable'])
+    })
+
+    it('closes the file if releasing the lock fails', async () => {
+      const {handler, file} = setup(slowLocker(() => Promise.reject(new Error('gone'))))
+      await assert.rejects(() => handler.send(req, context), /gone/)
+      assert.equal(file.destroyed, true)
+    })
+
+    it('closes the file if the response is cancelled before it is read', async () => {
+      const {handler, file} = setup(new MemoryLocker())
+      const response = await handler.send(req, context)
+      await response.body?.cancel()
+      assert.equal(file.destroyed, true)
+    })
+
+    it('sends the whole file', async () => {
+      const {handler, file} = setup(new MemoryLocker())
+      const response = await handler.send(req, context)
+      assert.equal(await response.text(), fs.readFileSync(import.meta.filename, 'utf8'))
+      assert.equal(file.destroyed, true)
+    })
+  })
+
   describe('filterContentType', () => {
     it('should return default headers value without metadata', () => {
       const fakeStore = sinon.stub(new DataStore())
@@ -142,6 +217,24 @@ describe('GetHandler', () => {
         contentType: 'image/png',
         contentDisposition: 'inline; filename="pet.png"',
       })
+    })
+
+    it('should return an encoded filename when it has non-ASCII characters', async () => {
+      const store = sinon.createStubInstance(FileStore)
+      const metadata = {filetype: 'image/png', filename: "it’s Zoë's 猫 (1).png"}
+      store.getUpload.resolves(new Upload({id: '1234', offset: 1, size: 1, metadata}))
+      // @ts-expect-error should
+      store.read.returns(stream.Readable.from(Buffer.alloc(1), {objectMode: false}))
+      const handler = new GetHandler(store, {path, locker: new MemoryLocker()})
+      req = new Request(`http://localhost${path}/1234`, {method: 'GET'})
+
+      const res = await handler.send(req, context)
+
+      assert.equal(res.status, 200)
+      assert.equal(
+        res.headers.get('Content-Disposition'),
+        `inline; filename="it_s Zo_'s _ (1).png"; filename*=UTF-8''it%E2%80%99s%20Zo%C3%AB%27s%20%E7%8C%AB%20%281%29.png`
+      )
     })
 
     it('should return headers force download when filetype is not in whitelist', () => {

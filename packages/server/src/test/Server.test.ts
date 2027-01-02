@@ -156,6 +156,35 @@ describe('Server', () => {
       request(listener).post('/').expect(412, 'Tus-Resumable Required\n', done)
     })
 
+    it('responds with a 500 if Node.js refuses a header', async () => {
+      const server = new Server({path: '/files', datastore: new DataStore()})
+      const cancel = sinon.spy()
+      // `Headers` accepts this character, but `http.ServerResponse` does not.
+      server.get('/files/invalid', async () => {
+        const headers = {'X-First': '1', 'X-Name': 'a\x7fb'}
+        return new Response(new ReadableStream({cancel}, {highWaterMark: 0}), {headers})
+      })
+      server.get('/files/failed', async () => {
+        const start = (c: ReadableStreamDefaultController) => c.error(new Error('failed'))
+        return new Response(new ReadableStream({start}), {headers: {'X-Name': 'a\x7fb'}})
+      })
+      const httpServer = http
+        .createServer((req, res) => {
+          res.setHeader('X-Before', '1')
+          server.handle(req, res)
+        })
+        .listen(0, '127.0.0.1')
+      try {
+        await request(httpServer).get('/files/failed').expect(500)
+        const response = await request(httpServer).get('/files/invalid').expect(500)
+        assert.equal(response.headers['x-first'], undefined)
+        assert.equal(response.headers['x-before'], '1')
+        assert.equal(cancel.callCount, 1)
+      } finally {
+        httpServer.close()
+      }
+    })
+
     it('keeps response headers behind middleware that wraps writeHead', async () => {
       server.get('/cookies', () => {
         const headers = new Headers({Location: '/somewhere'})

@@ -139,9 +139,22 @@ export class Server extends EventEmitter {
     // on-headers < 1.1.0 (such as the compression bundled in Next.js) corrupts.
     // Setting them on `res` instead works with any middleware.
     const {body, headers, status, statusText} = response
-    for (const name of headers.keys()) {
-      const value = name === 'set-cookie' ? headers.getSetCookie() : headers.get(name)
-      res.setHeader(name, value ?? '')
+    try {
+      for (const name of headers.keys()) {
+        const value = name === 'set-cookie' ? headers.getSetCookie() : headers.get(name)
+        res.setHeader(name, value ?? '')
+      }
+    } catch (error) {
+      // Node.js refuses some characters which `Headers` accepts.
+      log('Unexpected error', error)
+      await body?.cancel().catch(() => {})
+      for (const name of headers.keys()) res.removeHeader(name)
+      return sendNodeResponse(
+        res,
+        new Response(ERRORS.UNKNOWN_ERROR.body, {
+          status: ERRORS.UNKNOWN_ERROR.status_code,
+        })
+      )
     }
     return sendNodeResponse(res, new Response(body, {status, statusText}))
   }
