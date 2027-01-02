@@ -564,6 +564,41 @@ describe('Server', () => {
       }
     })
 
+    it('HEAD error responses in handleWeb should have a null body', async () => {
+      const datastore = new DataStore()
+      sinon
+        .stub(datastore, 'getUpload')
+        .resolves(new Upload({id: '1234', offset: 5, size: 5, needsCompletion: true}))
+      sinon.stub(datastore, 'write').resolves(5)
+      const onResponseError = sinon.stub().resolves({status_code: 422, body: 'invalid'})
+      const headServer = new Server({
+        path: '/files',
+        datastore,
+        onUploadFinish: async () => {
+          throw {status_code: 422, body: 'invalid'}
+        },
+        onResponseError,
+      })
+
+      const hookFail = await headServer.handleWeb(
+        new Request('http://localhost/files/1234', {
+          method: 'HEAD',
+          headers: {'Tus-Resumable': TUS_RESUMABLE},
+        })
+      )
+      assert.equal(hookFail.status, 422)
+      assert.equal(hookFail.headers.get('Tus-Resumable'), TUS_RESUMABLE)
+      assert.equal(hookFail.headers.get('Cache-Control'), 'no-store')
+      assert.equal(hookFail.body, null)
+      assert.equal(onResponseError.calledOnce, true)
+
+      const missingHeader = await headServer.handleWeb(
+        new Request('http://localhost/files/1234', {method: 'HEAD'})
+      )
+      assert.equal(missingHeader.status, 412)
+      assert.equal(missingHeader.body, null)
+    })
+
     it('POST should require Upload-Length header', (done) => {
       request(listener)
         .post(server.options.path)

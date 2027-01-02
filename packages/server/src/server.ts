@@ -218,7 +218,12 @@ export class Server extends EventEmitter {
         }
       }
 
-      return this.write(context, headers, status_code, body)
+      return this.write(
+        context,
+        headers,
+        status_code,
+        req.method === 'HEAD' ? null : body
+      )
     }
 
     if (req.method === 'GET') {
@@ -252,7 +257,12 @@ export class Server extends EventEmitter {
     }
 
     if (req.method !== 'OPTIONS' && !req.headers.get('tus-resumable')) {
-      return this.write(context, headers, 412, 'Tus-Resumable Required\n')
+      return this.write(
+        context,
+        headers,
+        412,
+        req.method === 'HEAD' ? null : 'Tus-Resumable Required\n'
+      )
     }
 
     // Validate all required headers to adhere to the tus protocol
@@ -294,7 +304,7 @@ export class Server extends EventEmitter {
         context,
         headers,
         status,
-        `Invalid ${invalid_headers.join(' ')}\n`
+        req.method === 'HEAD' ? null : `Invalid ${invalid_headers.join(' ')}\n`
       )
     }
 
@@ -368,7 +378,12 @@ export class Server extends EventEmitter {
     return isOriginAllowed ? origin : (allowedOrigins[0] ?? null)
   }
 
-  async write(context: CancellationContext, headers: Headers, status: number, body = '') {
+  async write(
+    context: CancellationContext,
+    headers: Headers,
+    status: number,
+    body: string | null = ''
+  ) {
     const isAborted = context.signal.aborted
     const responseBody = status === 204 || status === 205 || status === 304 ? null : body
 
