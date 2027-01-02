@@ -1113,6 +1113,7 @@ export class S3Store extends DataStore {
     let uploadIdMarker: string | undefined
     let isTruncated = true
     let deleted = 0
+    let failure: PromiseRejectedResult | undefined
 
     while (isTruncated) {
       const listResponse: AWS.ListMultipartUploadsCommandOutput =
@@ -1131,7 +1132,7 @@ export class S3Store extends DataStore {
           )
         }) || []
 
-      await Promise.all(
+      const results = await Promise.allSettled(
         expiredUploads.map(({Key, UploadId}) => {
           const id = Key as string
           return withLock(id, async () => {
@@ -1164,6 +1165,7 @@ export class S3Store extends DataStore {
           })
         })
       )
+      failure ??= results.find((result) => result.status === 'rejected')
 
       isTruncated = Boolean(listResponse.IsTruncated)
 
@@ -1173,6 +1175,8 @@ export class S3Store extends DataStore {
       }
     }
 
+    // Thrown last, so that one failing upload does not keep later pages from being cleaned up.
+    if (failure) throw failure.reason
     return deleted
   }
 

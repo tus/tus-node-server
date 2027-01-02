@@ -1060,6 +1060,37 @@ describe('S3DataStore', () => {
     assert.equal(abort.called, false)
   })
 
+  it('should clean up later pages before reporting an upload that failed', async () => {
+    const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 1})
+    // @ts-expect-error protected property
+    const client = store.client
+    const page = (Key: string) => ({
+      Uploads: [{Key, UploadId: `${Key}-id`, Initiated: new Date(0)}],
+    })
+    sinon
+      .stub(client, 'listMultipartUploads')
+      .onFirstCall()
+      .resolves({...page('failing'), IsTruncated: true, NextKeyMarker: 'failing'})
+      .onSecondCall()
+      .resolves(page('remaining'))
+    sinon.stub(client, 'listParts').resolves({})
+    sinon.stub(client, 'deleteObjects').resolves({})
+    const abort = sinon.stub(client, 'abortMultipartUpload').resolves({})
+    const error = new Error('locker is unavailable')
+
+    await assert.rejects(
+      store.deleteExpired(async (id, callback) => {
+        if (id === 'failing') throw error
+        await callback()
+      }),
+      (thrown) => thrown === error
+    )
+    assert.deepEqual(
+      abort.args.map(([input]) => input.Key),
+      ['remaining']
+    )
+  })
+
   it('should not delete an expired upload it does not get the lock for', async () => {
     const store = new S3Store({s3ClientConfig, expirationPeriodInMilliseconds: 1})
     // @ts-expect-error protected property
